@@ -4,6 +4,10 @@ Short entries: done, decided, blocked. Newest first.
 
 ---
 
+## 2026-12-03 — typecheck analyzer
+
+- **Blocked:** "Typecheck analyzer in the pipeline" (#114) needs the attribution engine (#94, PR #98) in `dev`; PR #98 is still open and `dev` has no `attribution.ts`, so the task is not started.
+
 ## 2026-11-24 — infra failure handling
 
 - **Task rewritten before starting.** "Infra failure handling" expanded in M3 to M1's depth from issue #113: slot requirements on analyzers, error boundary for thrown infra errors, timeout retry semantics without `analysedAt`, and user-visible status reporting.
