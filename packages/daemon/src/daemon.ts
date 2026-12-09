@@ -76,6 +76,12 @@ export interface DaemonOptions {
   readonly watchFactory?: WatchFactory;
   /** Overridable so a test does not wait out the retention cadence. */
   readonly retentionIntervalMs?: number;
+  /**
+   * Where the type-check registry comes from: its worker threads are a
+   * process boundary Node does not report, so a test that must see them all
+   * end wraps the real registry here.
+   */
+  readonly typecheckRegistry?: typeof createTypecheckRegistry;
 }
 
 export interface Daemon {
@@ -357,7 +363,10 @@ export function createDaemon(options: DaemonOptions): Daemon {
     readonly analyzers: readonly Analyzer[];
     readonly pool: (repo: Repo, shadow: ShadowRepo) => WorktreePool;
   } {
-    const registry = createTypecheckRegistry({ ...config.typecheck, logger: options.logger });
+    const registry = (options.typecheckRegistry ?? createTypecheckRegistry)({
+      ...config.typecheck,
+      logger: options.logger,
+    });
     typechecks = registry;
     const differ = createBaselineDiffer({ runner, registry, logger: options.logger });
     const pools = new Map<RepoId, { readonly shadow: ShadowRepo; readonly pool: WorktreePool }>();

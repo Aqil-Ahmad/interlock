@@ -8,6 +8,8 @@ import { dirname, join } from 'node:path';
 import { createLogger, resolveConfig, tokenPath } from '@interlock/shared';
 import type { BranchRef, Finding, Repo, SpanEvidence } from '@interlock/shared';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createTypecheckRegistry } from '@interlock/core';
+import type { TypecheckRegistry } from '@interlock/core';
 import { createDaemon } from '../src/daemon.js';
 import type { Daemon } from '../src/daemon.js';
 
@@ -123,7 +125,25 @@ describe('the M3 demo, through a daemon', () => {
       outgoing.end(payload);
     });
 
+  /** The registry the daemon made, wrapped so a test can see its services. */
+  let registry: TypecheckRegistry | null;
+
+  const startDaemon = async (): Promise<void> => {
+    daemon = createDaemon({
+      config: resolveConfig({ dataDir, repos: [root], daemon: { port: 0 } }),
+      logger: createLogger('test', { level: 'error', sink: () => undefined }),
+      sweepIntervalMs: 60 * 60_000,
+      watchFactory: silent,
+      typecheckRegistry: (registryOptions) => {
+        registry = createTypecheckRegistry(registryOptions);
+        return registry;
+      },
+    });
+    await daemon.start();
+  };
+
   beforeEach(() => {
+    registry = null;
     base = realpathSync(mkdtempSync(join(tmpdir(), 'interlock-demo-')));
     root = join(base, 'repo');
     dataDir = join(base, 'data');
@@ -146,13 +166,7 @@ describe('the M3 demo, through a daemon', () => {
   it(
     'raises the rename as a typecheck Finding naming A, within three minutes of the edit',
     async () => {
-      daemon = createDaemon({
-        config: resolveConfig({ dataDir, repos: [root], daemon: { port: 0 } }),
-        logger: createLogger('test', { level: 'error', sink: () => undefined }),
-        sweepIntervalMs: 60 * 60_000,
-        watchFactory: silent,
-      });
-      await daemon.start();
+      await startDaemon();
 
       // A renames and updates its own caller, committed; B adds a call to the
       // old name, uncommitted. Each type-checks on its own.
@@ -199,6 +213,33 @@ describe('the M3 demo, through a daemon', () => {
         [b.id, 'src/support.ts'],
         [b.id, 'src/support.ts'],
       ]);
+    },
+    BUDGET_MS + 30_000,
+  );
+
+  it(
+    'leaves no type-check service running once the daemon stops',
+    async () => {
+      await startDaemon();
+      writeAll(join(base, 'a'), {
+        'src/payments.ts': PAYMENTS.replace('processRefund', 'refundPayment'),
+        'src/checkout.ts': CHECKOUT.replaceAll('processRefund', 'refundPayment'),
+      });
+      git(join(base, 'a'), 'commit', '-qam', 'rename processRefund');
+      writeAll(join(base, 'b'), { 'src/support.ts': SUPPORT });
+      const { repos } = await call<{ repos: Repo[] }>('GET', '/api/repos');
+      const repoId = encodeURIComponent(repos[0]!.id);
+      const deadline = Date.now() + BUDGET_MS;
+      // Until the pair has been checked in its slot, which keeps a service
+      // rooted there for the next check.
+      while (registry!.live === 0 && Date.now() < deadline) {
+        await call('POST', `/api/repos/${repoId}/check`, { a: 'a', b: 'b' });
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      expect(registry!.live).toBeGreaterThan(0);
+
+      await daemon.stop();
+      expect(registry!.live).toBe(0);
     },
     BUDGET_MS + 30_000,
   );
