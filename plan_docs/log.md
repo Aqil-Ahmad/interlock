@@ -4,6 +4,20 @@ Short entries: done, decided, blocked. Newest first.
 
 ---
 
+## 2026-12-09 — typecheck analyzer
+
+- **Task expanded before starting,** from #114: which runs type-check, the slot and its dependencies, identity, configuration, and the edge cases with their tests. The two typecheck analyzer tasks were already one.
+- **Decided — only a run of a hot pair type-checks.** The pool is already the scheduler's hot set (ADR-0005: a pair enters the pool once the pre-filter marks it), so `PairRunRequest.escalated` is that set's answer at launch; a run not escalated leaves `needsSlot` analyzers out and is keyed on what ran. Escalation is decided from a run's merge, so a newly hot pair is queued again at once under a new `pair.scheduled` reason, `escalated` — additive to the event's wire format — caused by its `run.escalated`.
+- **Decided — the dependency checkout is the repository's own,** captured into the shadow as it stands, uncommitted manifest edits included, since what is installed follows the files on disk. A pair whose merged tree's dependency files differ gets no slot, and its type check is `infra-failure` until an install catches up.
+- **Decided — one typecheck Finding per key,** the pair unordered, the rule, the file reported in, the name read and the compiler's code; never a line. Several under one key in a run keep the first: the same stale name read twice in a file is one thing to fix. Content is the compiler's message without its position and each span's text, so a dismissal lasts while the code stands and an edit above it moves nothing.
+- **Decided — reconciliation and dismissal by a key per kind** (`findingKey`, `findingContent` in core), each kind only where its analyzer ran: a run of a pair not escalated must not resolve the type errors already open on it. Typecheck Findings are now dismissable.
+- **Decided — a configuration error only in the merge is `merge-breaks-tsconfig`,** confidence 0.5, no branch named; warnings are not reported. Its output names the file, and it claims no location, since the compiler gives an offset and no line.
+- **Decided — an analyzer names its tools** (`Analyzer.tools`, `typescript 6.0.3`), part of its verdict key and the run's, so a compiler upgrade judges content again; an analyzer with none keeps its keys.
+- **Decided — the daemon owns the registry, the differ and a pool per repository,** made again when the shadow registry hands a run a rebuilt shadow; a slot's eviction releases its service, and the registry closes after the scheduler stops. Attribution's compiler is loaded as the daemon starts, not awaited, so the first attribution does not pay it on a run.
+- **Measured — the demo through a daemon:** the M3 rename case, edit to typecheck Finding through the check route, 3.1–3.3 s for the whole test, the daemon's start included (Node 26.4.0, 3 runs). M3 allows three minutes.
+- **Blocked — the analyzer's floor in the fixture suite** edits `eval/`, which needs a maintainer's approval (hard rule 6), so the task stays unticked. Not built: twins through a daemon, since a check cannot tell a pair not yet checked in its slot from one checked clean; the core suite runs every twin through the analyzer in a slot.
+- **Flagged for a human — config still requires `sandbox.enabled` for `analyzers.typecheck`,** written when the type check was to run in the sandbox. Under ADR-0008 it runs in-process and executes nothing from a tree, so the rule no longer protects anything, but it is a security-posture rule, left as it is.
+
 ## 2026-12-09 — attribution engine, from the second review of #98
 
 - **Taken over to finish.** The branch is #98's commits as they stood, merged with `dev` — conflicts only in `analyzers/index.ts`, both exports kept, and this log — and the review's three points on top. The two typecheck analyzer tasks this branch and `dev` each added are folded into one, keeping both's Done when.

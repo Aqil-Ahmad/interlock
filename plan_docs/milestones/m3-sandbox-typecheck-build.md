@@ -582,6 +582,44 @@ _which branch caused which half_ of each one.
       **Files:** `packages/core/src/analyzers/` (the analyzer, its reconciliation key, `analyzers/index.ts`), `packages/daemon/src/` (the registry and the differ, `scheduler/run-pipeline.ts`, reconciliation, dismissal), `eval/` (its floor)
       **What:** join the baseline differ and the attribution engine into an analyzer in `ANALYZER_PIPELINE`: type-check the merged slot, keep what the baseline differ says the merge introduced, and attribute that. A merge-induced diagnostic becomes a Finding with both spans, a configuration error only in the merge one of its own rule, and an unavailable tree `infra-failure`. The daemon constructs the registry and the differ, lets a slot's service go through the pool's `onEvict`, and stops both on `close()`. Gathered here from the tasks above, which each left one of these to it.
 
+  Expanded before starting, from #114. **Which runs type-check.** A slot is a
+  pair's only once the scheduler escalates it — a clean merge with a file or
+  directory in common, admitted to the pool-sized hot set — so only a run of a
+  hot pair runs the slot-bound analyzers, in the pair's slot; any other run
+  leaves them out, and is keyed on the analyzers that ran, so the escalated run
+  of the same content is new rather than its duplicate. Escalation is decided
+  from a run's merge, after it, so a newly hot pair is queued again at once
+  (`pair.scheduled`, reason `escalated`, caused by its `run.escalated`), and
+  every later run of it is escalated from the start.
+
+  **The slot and its dependencies.** The checkout a slot check borrows
+  installed packages from is the repository's own, captured into the shadow as
+  it stands. A merged tree whose dependency files differ from it gets no slot,
+  and the slot-bound analyzers then say so as `infra-failure` — install, and
+  the retry finds one — never as clean. The run records the slot's commit as
+  the merge's.
+
+  **Identity.** One Finding per key: the pair unordered, the rule, the file the
+  compiler reported in, the name it reads and the compiler's code; several
+  diagnostics under one key in a run keep the first. Content, for a dismissal,
+  is the compiler's message without the position it prints and each span's
+  text by branch. Reconciliation and dismissal go through one key per kind
+  (`findingKey`, `findingContent`), and each kind is reconciled only by a run
+  in which its analyzer ran.
+
+  **Configuration.** An error only the merge's configuration has is one
+  Finding, `merge-breaks-tsconfig`, confidence 0.5, naming no branch; a warning
+  is not, since it stops nothing.
+
+  **Edge cases and the tests they need:** a pair not escalated (slot analyzers
+  left out, keyed apart); a newly hot pair (one follow-up run, in the slot); a
+  deferred pair (never in a slot); a pair whose dependency files differ (no
+  slot, `infra-failure`); a type error kept, resolved, left open by a run that
+  did not look, and dismissed; an error on `main` and one on a side alone; a
+  configuration error only in the merge; two diagnostics under one key; a base
+  that cannot be checked; a superseded run (`skipped`); a tool upgrade (a cache
+  miss); the daemon stopping with a service live.
+
   **Done when:**
   - the M3 demo case is a Finding in a daemon run, and the twins are clean;
   - attribution is given the baseline differ's output and nothing else: a
