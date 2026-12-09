@@ -30,6 +30,10 @@ Short entries: done, decided, blocked. Newest first.
 - **Mutation: 5 mutations over the two new decisions, 5 caught.**
 - **Checked — `pnpm verify:static` and `test:untouched` pass; the full suite with coverage, Docker 29.9 running, as a non-root user on Node 26.4.0:** 2,235 pass and no floor is missed; the two failures are the git 2.43 stale-snapshot cases in `speculative-merge.test.ts`, untouched here.
 
+## 2026-12-03 — typecheck analyzer
+
+- **Blocked:** "Typecheck analyzer in the pipeline" (#114) needs the attribution engine (#94, PR #98) in `dev`; PR #98 is still open and `dev` has no `attribution.ts`, so the task is not started.
+
 ## 2026-11-24 — infra failure handling
 
 - **Task rewritten before starting.** "Infra failure handling" expanded in M3 to M1's depth from issue #113: slot requirements on analyzers, error boundary for thrown infra errors, timeout retry semantics without `analysedAt`, and user-visible status reporting.
