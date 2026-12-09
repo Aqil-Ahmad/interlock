@@ -849,6 +849,63 @@ describe('scheduler', () => {
       expect(scheduler.stats.escalationRate).toBe(1);
     });
 
+    it('runs a newly hot pair again at once in its slot, and every later run of it there', async () => {
+      make();
+      const { x, pair } = clean('file');
+      const runs: boolean[] = [];
+      // Keyed as the pipeline keys it: a run in the slot judged more.
+      answer = (request) => {
+        runs.push(request.escalated);
+        return analysed(request, request.escalated ? 'c:slot' : 'c', true);
+      };
+
+      await changed(x);
+      clock.advance(2_000);
+      await settle();
+      expect(runs).toEqual([false, true]);
+      const [escalated] = published('run.escalated');
+      const followUp = published('pair.scheduled').at(-1)!;
+      expect(followUp.payload).toMatchObject({ mergePairId: pair.pair.id, reason: 'escalated' });
+      expect(followUp.causedBy).toBe(escalated!.id);
+
+      // Hot now: the next change runs in the slot straight away, once.
+      answer = (request) => {
+        runs.push(request.escalated);
+        return analysed(request, request.escalated ? 'd:slot' : 'd', true);
+      };
+      await changed(x);
+      clock.advance(2_000);
+      await settle();
+      expect(runs).toEqual([false, true, true]);
+      expect(
+        published('pair.scheduled').filter(
+          (record) => (record.payload as { reason: string }).reason === 'escalated',
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('gives a pair it defers no slot, and no run in one', async () => {
+      make({ poolSize: 1 });
+      const first = clean('file');
+      const second = clean('file');
+      const slotted = new Map<string, boolean[]>();
+      answer = (request) => {
+        const key = request.candidate.pair.key;
+        slotted.set(key, [...(slotted.get(key) ?? []), request.escalated]);
+        return analysed(request, `${key}:${String(request.escalated)}`, true);
+      };
+      await changed(first.x);
+      clock.advance(2_000);
+      await settle();
+      await changed(second.x);
+      clock.advance(2_000);
+      await settle();
+
+      expect(slotted.get(first.pair.pair.key)).toEqual([false, true]);
+      expect(slotted.get(second.pair.pair.key)).toEqual([false]);
+      expect(scheduler.stats.deferred).toBe(1);
+    });
+
     it('never escalates without an overlap reason, or a conflicted merge', async () => {
       make();
       const cases = [clean('unknown'), clean('none', true)];
