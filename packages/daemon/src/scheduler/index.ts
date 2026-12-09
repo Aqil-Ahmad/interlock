@@ -430,6 +430,9 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       },
       cause === null ? {} : { causedBy: cause },
     );
+    // Stopped while that was written: `stop` has already emptied the queue
+    // and told its waiters, so an entry added now would never run.
+    if (!active) return false;
     // A person waits on a manual entry, and on a follow-up a check was handed
     // to: either starts ahead of the queue.
     const manual = reason === 'manual' || waiters.length > 0;
@@ -717,8 +720,10 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     // keyed apart from the one that did not, so it is not a duplicate.
     // Waiters go with it: the run they asked for is not the whole answer.
     if (current !== undefined) return false;
-    await enqueue(candidate, 'escalated', escalated, waiters);
-    return waiters.length > 0;
+    if (await enqueue(candidate, 'escalated', escalated, waiters)) return waiters.length > 0;
+    // Stopping: the follow-up was never queued, so stop cannot reject them.
+    for (const waiter of waiters) waiter.reject(stopping());
+    return true;
   };
 
   /** The hot pair least worth keeping: lowest overlap, then longest unused. */

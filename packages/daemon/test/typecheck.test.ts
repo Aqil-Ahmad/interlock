@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -148,6 +148,58 @@ describe('openTypecheck', () => {
     expect(typecheck.pool(repo, shadow)).toBe(pool);
     expect(typecheck.pool(repo, { ...shadow })).toBe(pool);
     expect(typecheck.pool(repo, { ...shadow, generation: 'rebuilt' })).not.toBe(pool);
+    await typecheck.close();
+  });
+
+  it('loads the pool for a rebuilt clone only once the old slots are out of use, and lets their services go', async () => {
+    const typecheck = open();
+    const mergeBaseSha = git('rev-parse', 'main');
+    const [x, y] = ['x', 'y'].map(branch) as [string, string];
+    const dependencyTreeOid = git('rev-parse', 'main^{tree}');
+    const request = async (on: ShadowRepo) => ({
+      key: makePairKey(ulid<BranchRefId>(), ulid<BranchRefId>()),
+      commitA: x,
+      commitB: y,
+      merged: await speculativeMerge(
+        { shadow: on, commitA: x, commitB: y, mergeBaseSha },
+        { runner },
+      ),
+      dependencyTreeOid,
+    });
+
+    const order: string[] = [];
+    let letGo!: () => void;
+    const held = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    let oldSlot = '';
+    const old = typecheck.pool(repo, shadow).withSlot(await request(shadow), async (slot) => {
+      oldSlot = slot.path;
+      await held;
+      order.push(existsSync(join(slot.path, 'x.ts')) ? 'old slot whole' : 'old slot gone');
+    });
+    while (oldSlot === '') await new Promise((resolve) => setImmediate(resolve));
+
+    rmSync(shadow.rootPath, { recursive: true, force: true });
+    const rebuilt = await ensureShadow(
+      { kind: 'user', rootPath: root, gitDir: join(root, '.git') },
+      { runner, dataDir, repoId: repo.id },
+    );
+    expect(rebuilt.generation).not.toBe(shadow.generation);
+    const fresh = typecheck.pool(repo, rebuilt).withSlot(await request(rebuilt), () => {
+      order.push('new slot');
+      return Promise.resolve();
+    });
+
+    // Time for a pool that did not wait to load, discard the old slot and run
+    // in its own: what is asserted is that nothing of that happened.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(order).toEqual([]);
+    letGo();
+    await old;
+    await fresh;
+    expect(order).toEqual(['old slot whole', 'new slot']);
+    expect(released).toContain(oldSlot);
     await typecheck.close();
   });
 

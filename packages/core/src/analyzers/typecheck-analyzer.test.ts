@@ -139,6 +139,19 @@ describe('typecheckFindingKey', () => {
     expect(at(4, 'refund')).toBe(at(40, 'refund'));
   });
 
+  it('takes the position out of a message whose path holds a colon', () => {
+    const at = (line: number) =>
+      typecheckFindingKey(
+        finding({
+          symbol: null,
+          path: 'src/a:b.ts',
+          lineB: line,
+          output: `src/a:b.ts(${String(line)},10): error TS2322: Type 'string' is not assignable to type 'number'.`,
+        }),
+      );
+    expect(at(4)).toBe(at(5));
+  });
+
   it('is no key for another kind, or for one with no compiler output', () => {
     expect(typecheckFindingKey(finding({ kind: 'textual' }))).toBeNull();
     expect(typecheckFindingKey(finding({ evidence: [] }))).toBeNull();

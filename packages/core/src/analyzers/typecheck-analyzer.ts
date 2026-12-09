@@ -16,7 +16,8 @@ import {
   attributeDiagnostics,
 } from './attribution.js';
 import type { BaselineDiffer } from './baseline.js';
-import { TYPESCRIPT_VERSION } from './typecheck-paths.js';
+import { runRequired } from '../git/repo-handle.js';
+import { DEFAULT_PROJECT, TYPESCRIPT_VERSION } from './typecheck-paths.js';
 import type { ConfigDiagnostic } from './typecheck.js';
 
 /**
@@ -69,6 +70,9 @@ export function createTypecheckAnalyzer(options: TypecheckAnalyzerOptions): Anal
 
     analyze: async (context: AnalyzerContext): Promise<AnalyzerOutcome> => {
       const { slot, dependencies, mergeRequest, signal } = context;
+      // A merge with no project to check has no type errors to find: clean,
+      // as a repository that is not TypeScript is, and not the environment.
+      if (!(await hasProject(context))) return CLEAN;
       // The pipeline never calls a slot analyzer without one; asked anyway,
       // a check that cannot happen is not one that found nothing.
       if (slot === null || dependencies === undefined) {
@@ -256,5 +260,21 @@ export function typecheckFindingContent(finding: Finding): string | null {
 
 /** The compiler's message with the `file(line,col): ` it opens with taken out. */
 function withoutPosition(output: string): string {
-  return output.replace(/^[^:\n]*\(\d+,\d+\): /u, '');
+  // Up to the first `(line,col): `, not the first colon: a path can hold one.
+  return output.replace(/^[^\n]*?\(\d+,\d+\): /u, '');
+}
+
+/**
+ * Whether the merged tree has the project the differ checks, read from the
+ * shadow rather than the slot: a merge with no slot can still say it has none.
+ */
+async function hasProject(context: AnalyzerContext): Promise<boolean> {
+  const listed = await runRequired(context.runner, context.mergeRequest.shadow, [
+    'ls-tree',
+    '--name-only',
+    context.merged.treeOid,
+    '--',
+    DEFAULT_PROJECT,
+  ]);
+  return listed.stdout.trim() !== '';
 }

@@ -1283,6 +1283,18 @@ describe('scheduler', () => {
       });
     });
 
+    it('rejects a check whose run lands hot after it stops, with no follow-up to hand it to', async () => {
+      make();
+      const checking = scheduler.check(candidate(branch(), branch(), 'file'));
+      await settle();
+
+      const stopping = scheduler.stop();
+      held[0]!.resolve(analysed(held[0]!.request, 'c', true));
+      await stopping;
+
+      await expect(checking).rejects.toMatchObject({ code: 'DAEMON_UNREACHABLE' });
+    });
+
     it('stops listening, cancels debounces, and waits for runs in flight', async () => {
       make();
       const [x, y] = [branch(), branch()];

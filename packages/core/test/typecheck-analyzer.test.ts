@@ -20,6 +20,7 @@ import { TYPESCRIPT_VERSION } from '../src/analyzers/typecheck-paths.js';
 import { createTypecheckRegistry } from '../src/analyzers/typecheck.js';
 import type { TypecheckRegistry } from '../src/analyzers/typecheck.js';
 import { createGitRunner } from '../src/git/repo-handle.js';
+import type { GitRunner } from '../src/git/repo-handle.js';
 import {
   PROJECT,
   SEMANTIC_CASES,
@@ -125,6 +126,15 @@ describe('the typecheck analyzer', () => {
       expect(await pair.analyse(analyzer)).toEqual({ verdict: 'clean', findings: [] });
     });
   }
+
+  it('finds nothing, and is no failure, in a repository with no TypeScript project', async () => {
+    const pair = await fixtures.pair(
+      { 'config.js': 'export const retries = 3;\n' },
+      committed(write('config.js', 'export const retries = 4;\n')),
+      committed(write('other.js', 'export const other = 1;\n')),
+    );
+    expect(await pair.analyse(analyzer)).toEqual({ verdict: 'clean', findings: [] });
+  });
 
   it("keeps the default branch's own errors out, and reports the merge's beside them", async () => {
     const rename = caseNamed('rename-vs-callsite');
@@ -298,10 +308,19 @@ describe('the typecheck analyzer, with a differ stood in', () => {
       merged: { clean: true, treeOid: 'd'.repeat(40), conflictedPaths: [] },
       slot: { path: '/nowhere/slot', treeOid: 'd'.repeat(40), commitSha: 'e'.repeat(40) },
       dependencies: { root: '/nowhere', treeOid: 'f'.repeat(40) },
-      runner: createGitRunner(),
+      runner: projectListed,
       logger: silentLogger,
       signal,
     }) as unknown as AnalyzerContext;
+  // The tree is stood in too: it lists a project, and anything else reaches a
+  // real git, which fails on a shadow that is not there.
+  const git = createGitRunner();
+  const projectListed: GitRunner = {
+    run: (repo, args, options) =>
+      args[0] === 'ls-tree'
+        ? Promise.resolve({ stdout: 'tsconfig.json\n', stderr: '', exitCode: 0 })
+        : git.run(repo, args, options),
+  };
 
   it('reports no configuration warning: a warning stops nothing', async () => {
     const warned = createTypecheckAnalyzer({
