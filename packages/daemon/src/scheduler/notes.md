@@ -246,17 +246,27 @@ at once, up to three times, and then treats it as infrastructure.
 
 ## 7. Escalate, and keep hot pairs hot
 
-A clean merge with a `file` or `directory` overlap would be worth a semantic
-check. No semantic analyzer runs yet, so escalation is decided and recorded —
-`run.escalated` — and nothing more; the rate is measurable from the log.
+A clean merge with a `file` or `directory` overlap is worth a semantic check,
+and escalation is what buys it one: the pair joins the hot set, recorded as
+`run.escalated`, and a run of a hot pair is escalated — it merges, then runs
+every analyzer, the slot-bound ones in the pair's slot of the worktree pool. A
+run of a pair not in the set leaves the slot-bound analyzers out, and is keyed
+on what it ran, so the escalated run of the same content is new rather than a
+duplicate of it.
+
+Escalation is decided after a run, from what it merged, so the run that earns a
+slot ran without one. A pair newly in the set is therefore queued again at
+once, `pair.scheduled` with reason `escalated`, caused by its `run.escalated`;
+every later run of it, while it stays hot, is escalated from the start.
 
 Escalated pairs claim one of the pool's slots, and the scheduler keeps that set
 itself, pool-sized. A newcomer displaces a hot pair only if it overlaps more, or
-if the hot pair has gone unused for ten minutes; otherwise it is deferred.
-Every eviction discards the incremental compiler state that makes the next check
-of that pair cheap, so round-robin fairness here is the worst available
-strategy. The evictions this set makes are the pool's eviction rate: the ones
-the pool will make once something runs in it.
+if the hot pair has gone unused for ten minutes; otherwise it is deferred, and
+its runs leave the slot-bound analyzers out. Every eviction discards the
+incremental compiler state that makes the next check of that pair cheap, so
+round-robin fairness here is the worst available strategy. The pool evicts by
+its own recency when a new pair claims a slot, and the two sets agree because
+they are the same size and a slot is claimed only by an escalated run.
 
 ## 8. Back off
 
