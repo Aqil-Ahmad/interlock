@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { makePairKey, ulid } from '@interlock/shared';
+import { makePairKey, silentLogger, ulid } from '@interlock/shared';
 import type {
   BranchRef,
   BranchRefId,
@@ -11,6 +11,7 @@ import type {
   SnapshotId,
   SpeculativeRunId,
 } from '@interlock/shared';
+import type { Analyzer, AnalyzerContext, AnalyzerOutcome } from '../../src/analyzers/analyzer.js';
 import { attributeDiagnostics } from '../../src/analyzers/attribution.js';
 import type { AttributedDiagnostics, AttributionRequest } from '../../src/analyzers/attribution.js';
 import { listTree } from '../../src/analyzers/typecheck.js';
@@ -86,6 +87,15 @@ export interface Pair {
   readonly diagnostics: readonly FileDiagnostic[];
   /** Attribute the pair's diagnostics, or what `overrides` puts in their place. */
   attribute(overrides?: Partial<AttributionRequest>): Promise<AttributedDiagnostics>;
+  /**
+   * Run `analyzer` as a run of the pipeline would on the merge: in the pair's
+   * pool slot, the base standing for the dependency checkout, unless `slot` is
+   * false, when it is handed none.
+   */
+  analyse(
+    analyzer: Analyzer,
+    options?: { readonly signal?: AbortSignal; readonly slot?: boolean },
+  ): Promise<AnalyzerOutcome>;
 }
 
 export interface PairOptions {
@@ -269,6 +279,41 @@ async function buildPair(
     changeSetB: sideB.changeSet,
     diagnostics,
     attribute: (overrides = {}) => attributeDiagnostics({ ...request, ...overrides }, { runner }),
+    analyse: async (analyzer, analyseOptions = {}) => {
+      const context: AnalyzerContext = {
+        runId: request.runId,
+        branchA: sideA.id,
+        branchB: sideB.id,
+        changeSetA: sideA.changeSet,
+        changeSetB: sideB.changeSet,
+        mergeRequest: merge,
+        merged,
+        slot: null,
+        runner,
+        logger: silentLogger,
+        signal: analyseOptions.signal ?? new AbortController().signal,
+      };
+      if (analyseOptions.slot === false) return analyzer.analyze(context);
+      const dependencyTreeOid = git(user, 'rev-parse', `${mergeBaseSha}^{tree}`);
+      const pool = createWorktreePool(shadow, { runner, dataDir, repoId, size: 1 });
+      const outcome = await pool.withSlot(
+        {
+          key: makePairKey(sideA.id, sideB.id),
+          commitA: sideA.commit,
+          commitB: sideB.commit,
+          merged,
+          dependencyTreeOid,
+        },
+        (slot) =>
+          analyzer.analyze({
+            ...context,
+            slot,
+            dependencies: { root: user, treeOid: dependencyTreeOid },
+          }),
+      );
+      if (outcome.kind !== 'ran') throw new Error(`the slot was skipped: ${outcome.reason}`);
+      return outcome.value;
+    },
   };
 }
 
