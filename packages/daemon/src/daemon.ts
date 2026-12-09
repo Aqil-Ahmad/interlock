@@ -1,30 +1,10 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import {
-  ANALYZER_PIPELINE,
-  createBaselineDiffer,
-  createGitRunner,
-  createTypecheckAnalyzer,
-  createTypecheckRegistry,
-  createWorktreePool,
-  loadAttributionCompiler,
-} from '@interlock/core';
-import type {
-  Analyzer,
-  GitRunner,
-  ShadowRepo,
-  TypecheckRegistry,
-  WorktreePool,
-} from '@interlock/core';
+import { createGitRunner } from '@interlock/core';
+import type { createTypecheckRegistry } from '@interlock/core';
+import type { GitRunner } from '@interlock/core';
 import { INTERLOCK_PROTOCOL_VERSION } from '@interlock/shared';
-import type {
-  DaemonRuntime,
-  EventRecord,
-  InterlockConfig,
-  Logger,
-  Repo,
-  RepoId,
-} from '@interlock/shared';
+import type { DaemonRuntime, EventRecord, InterlockConfig, Logger } from '@interlock/shared';
 import { createApiServer } from './api/index.js';
 import { createChecks } from './check.js';
 import { createDismissals } from './dismiss.js';
@@ -46,6 +26,8 @@ import type { RunPipeline } from './scheduler/run-pipeline.js';
 import { createShadowCollector, createShadowRegistry } from './shadows.js';
 import { openStore } from './store/index.js';
 import type { Store } from './store/index.js';
+import { openTypecheck } from './typecheck.js';
+import type { Typecheck } from './typecheck.js';
 import { createWatcher } from './watcher/index.js';
 import type { WatchFactory, Watcher } from './watcher/index.js';
 
@@ -129,7 +111,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
   let pipeline: RunPipeline | null = null;
   let scheduler: Scheduler | null = null;
   /** The type-check services of the hot slots, closed once no run can ask for one. */
-  let typechecks: TypecheckRegistry | null = null;
+  let typechecks: Typecheck | null = null;
   let runtime: DaemonRuntime | null = null;
   /**
    * Reaps agent sessions on the same cadence the watcher reconciles on.
@@ -257,16 +239,24 @@ export function createDaemon(options: DaemonOptions): Daemon {
         });
       }, cadence);
 
-      const typecheck = config.analyzers.typecheck ? openTypecheck(runner) : null;
+      const typecheck = config.analyzers.typecheck
+        ? openTypecheck({
+            config,
+            runner,
+            logger: options.logger,
+            ...(options.typecheckRegistry === undefined
+              ? {}
+              : { registry: options.typecheckRegistry }),
+          })
+        : null;
+      typechecks = typecheck;
       const runs = createRunPipeline({
         store,
         bus,
         runner,
         shadows,
         logger: options.logger,
-        ...(typecheck === null
-          ? {}
-          : { analyzers: typecheck.analyzers, slots: { pool: typecheck.pool } }),
+        ...(typecheck === null ? {} : { analyzers: typecheck.analyzers, slots: typecheck }),
       });
       pipeline = runs;
       runs.attach();
@@ -346,55 +336,6 @@ export function createDaemon(options: DaemonOptions): Daemon {
       await shutdown();
       throw error;
     }
-  }
-
-  /**
-   * The typecheck analyzer and what it runs on, made once for the process: a
-   * type-check registry holding a service per hot slot, a differ caching tree
-   * reports over it, and a worktree pool per repository whose slots the
-   * services are rooted in.
-   *
-   * A pool is made for the shadow the run merges in, and made again when the
-   * registry hands a run a rebuilt one: a pool asserts the shadow it was given
-   * is the real one, and a slot made from a shadow since rebuilt names commits
-   * the new one has never had.
-   */
-  function openTypecheck(runner: GitRunner): {
-    readonly analyzers: readonly Analyzer[];
-    readonly pool: (repo: Repo, shadow: ShadowRepo) => WorktreePool;
-  } {
-    const registry = (options.typecheckRegistry ?? createTypecheckRegistry)({
-      ...config.typecheck,
-      logger: options.logger,
-    });
-    typechecks = registry;
-    const differ = createBaselineDiffer({ runner, registry, logger: options.logger });
-    const pools = new Map<RepoId, { readonly shadow: ShadowRepo; readonly pool: WorktreePool }>();
-    // Not awaited here: it costs about 360 ms on this thread, and paid now it
-    // is not paid inside the first run that attributes a diagnostic.
-    void loadAttributionCompiler().catch((error: unknown) => {
-      log.warn('the compiler attribution parses with did not load', {
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    });
-    return {
-      analyzers: [...ANALYZER_PIPELINE, createTypecheckAnalyzer({ differ })],
-      pool: (repo, shadow) => {
-        const known = pools.get(repo.id);
-        if (known?.shadow === shadow) return known.pool;
-        const pool = createWorktreePool(shadow, {
-          runner,
-          dataDir: config.dataDir,
-          repoId: repo.id,
-          logger: options.logger,
-          // Before the slot's files go: the service rooted in it is let go
-          // while the tree it reads is still whole.
-          onEvict: (eviction) => registry.release(eviction.path),
-        });
-        pools.set(repo.id, { shadow, pool });
-        return pool;
-      },
-    };
   }
 
   async function shutdown(): Promise<void> {
