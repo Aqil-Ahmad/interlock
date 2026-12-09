@@ -847,6 +847,37 @@ describe('run pipeline', () => {
       }
     });
 
+    it('misses once a tool an analyzer runs through is upgraded', async () => {
+      const withTool = (version: string): RunPipeline => {
+        const made = createRunPipeline({
+          store,
+          bus,
+          runner,
+          shadows,
+          logger: silentLogger,
+          analyzers: [{ ...textualAnalyzer, tools: [`typescript ${version}`] }],
+        });
+        made.attach();
+        return made;
+      };
+      const older = withTool('6.0.3');
+      const first = await run(undefined, older);
+      older.detach();
+      lastKey = null;
+      const same = withTool('6.0.3');
+      expect(await run(undefined, same)).toMatchObject({ kind: 'analysed', cached: true });
+      same.detach();
+      lastKey = null;
+      const newer = withTool('6.1.0');
+      const upgraded = await run(undefined, newer);
+      newer.detach();
+
+      expect(upgraded).toMatchObject({ kind: 'analysed', cached: false });
+      expect((upgraded as { contentKey: string }).contentKey).not.toBe(
+        (first as { contentKey: string }).contentKey,
+      );
+    });
+
     it('misses under another build of the code that merges and classifies', async () => {
       await run();
       const { runner: watched, calls } = recording();
