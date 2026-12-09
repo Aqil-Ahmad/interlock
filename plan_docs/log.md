@@ -4,6 +4,10 @@ Short entries: done, decided, blocked. Newest first.
 
 ---
 
+## 2026-12-09 — typecheck floor in the fixture suite (#125)
+
+- **Blocked — the floor cannot be measured until two things land:** #123 merges, and the eval runner gives slot analyzers a pool slot. On #123's branch the typecheck analyzer is not in `ANALYZER_PIPELINE`, and `eval/fixtures/runner.ts` passes `slot: null`, so it would score `infra-failure` on every fixture. Both the runner change and the floor value are `eval/` edits, which need a maintainer's approval (hard rule 6).
+
 ## 2026-12-09 — attribution engine, from the second review of #98
 
 - **Taken over to finish.** The branch is #98's commits as they stood, merged with `dev` — conflicts only in `analyzers/index.ts`, both exports kept, and this log — and the review's three points on top. The two typecheck analyzer tasks this branch and `dev` each added are folded into one, keeping both's Done when.
