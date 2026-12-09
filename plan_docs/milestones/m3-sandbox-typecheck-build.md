@@ -434,10 +434,10 @@ _which branch caused which half_ of each one.
   in the module a relative specifier resolves to (`.ts`, `.tsx`, `.d.ts`,
   `.mts`, `.cts`, `.js` read as `.ts`, `/index.ts`), as an exported declaration
   or an export specifier, an alias followed to the name it imports; for a name
-  that does not resolve, at the top level of the reference's own file; for a
-  property, as the one class or interface member of that name in the files
-  either ChangeSet touches. A bare specifier, a global, or more than one
-  candidate is attributed to no branch.
+  that does not resolve, at the top level of the reference's own file. A
+  member is not looked for: which declaration it reads depends on the type of
+  the object, which only the type checker knows. A bare specifier, a global, a
+  member, or more than one candidate is attributed to no branch.
 
   **The declaring branch** is the one whose ChangeSet touches the declaration —
   a hunk's old range crosses it, an insertion lands strictly inside it, or the
@@ -445,7 +445,8 @@ _which branch caused which half_ of each one.
   show a change the family explains: _moved_, the name exported from exactly
   one other file that branch added or modified; _renamed_, a declaration of the
   same kind under another name where the base declaration maps to, the old name
-  gone from the file; _removed_, the name gone; _signature changed_, for an
+  gone from the file, and never for a named import, whose neighbours in its
+  statement are not its new name; _removed_, the name gone; _signature changed_, for an
   arity, the minimum, maximum or rest of its parameters differs from the base's,
   overloads included. A removal names its branch under the generic rule.
 
@@ -522,8 +523,12 @@ _which branch caused which half_ of each one.
   - both branches changing the declaration, a reference already in the base, a
     code it does not recognise and a missing ChangeSet each produce a Finding
     with confidence 0.5, `originBranch` null and the rationale for that case —
-    and so does a stale ChangeSet, a non-relative import, and a file it cannot
-    read;
+    and so does a stale ChangeSet, a non-relative import, a file it cannot
+    read, and a member read from an object — a renamed method, or a variable
+    one branch retyped to a class without the member;
+  - a named import one branch drops while the other starts using the name is
+    a removal under the generic rule, its trail `deleted`, never a rename to
+    the import beside it;
   - an excerpt holding terminal control characters and a secret is redacted and
     kept to the excerpt bounds;
   - no Finding's title, description or rationale holds a name or path from the

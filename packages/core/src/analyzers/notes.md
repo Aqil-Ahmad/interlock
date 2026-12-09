@@ -11,13 +11,13 @@ a name the module no longer exports, TS2305 at the import specifier. A table
 from code to rule would call every stale import a move, or every one a rename.
 So a code says only which family the error is in:
 
-| Codes            | Family | Looked for                                |
-| ---------------- | ------ | ----------------------------------------- |
-| 2304, 2552       | name   | at the top of the reference's own file    |
-| 2339, 2551       | name   | as a member, or a namespace import's name |
-| 2305, 2614, 2724 | name   | as an export of the imported module       |
-| 2554, 2555       | arity  | by the callee: imported, local or member  |
-| anything else    | —      | not looked for; no branch is named        |
+| Codes            | Family | Looked for                                 |
+| ---------------- | ------ | ------------------------------------------ |
+| 2304, 2552       | name   | at the top of the reference's own file     |
+| 2339, 2551       | name   | a namespace import's name; a member is not |
+| 2305, 2614, 2724 | name   | as an export of the imported module        |
+| 2554, 2555       | arity  | by the callee: imported or local           |
+| anything else    | —      | not looked for; no branch is named         |
 
 Each twin — 2552 of 2304, 2551 of 2339 — is the same error with a "did you
 mean" attached, which TypeScript adds whenever the old name is close to one in
@@ -62,14 +62,27 @@ answer is the rationale:
    cannot be read — absent, over the parse cap, binary, nested past the
    parser's stack, or with a line break git does not count;
 3. a ChangeSet missing, or naming another branch;
-4. no unique declaration — a bare specifier, a global, several candidates;
-5. a ChangeSet that does not describe the merged commit;
-6. the reference already in the base;
-7. both branches, or neither, touching the declaration, or the one that did
+4. a member, read from an object whose type only the type checker knows;
+5. no unique declaration — a bare specifier, a global, several candidates;
+6. a ChangeSet that does not describe the merged commit;
+7. the reference already in the base;
+8. both branches, or neither, touching the declaration, or the one that did
    still having it as the diagnostic needs;
-8. a line that cannot be placed in a branch's file;
-9. both branches, or neither, adding the reference, or the declaring branch
-   adding it too.
+9. a line that cannot be placed in a branch's file;
+10. both branches, or neither, adding the reference, or the declaring branch
+    adding it too.
+
+A member is never looked for by its name. Which declaration `x.member` reads
+depends on the type of `x`, and that type can change without either branch
+touching the member: a branch that retypes a variable breaks every member read
+from it. Matched by name across what the branches changed, the break was
+blamed on whichever member of that name a branch happened to rename. Until
+attribution can ask the type checker, a member names no branch.
+
+A dropped named import is a removal, never a rename. The binding lives in a
+statement that can hold others, so the region it leaves still holds its
+neighbours; taking one of them for its new name called an unused import's
+removal — the commonest edit an agent makes — a rename.
 
 Every one of these still raises a Finding: the merged tree does not compile,
 and that is ground truth. It names no branch, carries confidence 0.5 against an
