@@ -595,9 +595,16 @@ _which branch caused which half_ of each one.
   **The slot and its dependencies.** The checkout a slot check borrows
   installed packages from is the repository's own, captured into the shadow as
   it stands. A merged tree whose dependency files differ from it gets no slot,
-  and the slot-bound analyzers then say so as `infra-failure` — install, and
-  the retry finds one — never as clean. The run records the slot's commit as
-  the merge's.
+  and the slot-bound analyzers then say so as `infra-failure`, never as clean.
+  An install alone does not clear it: the checkout's dependency files have to
+  match the merged tree's first — a branch that changed `package.json` while
+  the checkout stays on `main` gets no slot however often it is installed. The
+  run records the slot's commit as the merge's.
+
+  A pair holding a Finding is escalated whatever its overlap, so one left open
+  across a restart, or by an edit that took the overlap away, is still checked
+  in a slot. A check of a pair its run makes hot is answered by the follow-up
+  in the slot, not by the run that earned it.
 
   **Identity.** One Finding per key: the pair unordered, the rule, the file the
   compiler reported in, the name it reads and the compiler's code; several

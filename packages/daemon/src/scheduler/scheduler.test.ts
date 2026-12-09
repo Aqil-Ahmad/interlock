@@ -884,6 +884,38 @@ describe('scheduler', () => {
       ).toHaveLength(1);
     });
 
+    it('escalates a pair holding a Finding whatever its overlap, as after a restart', async () => {
+      make();
+      const [x, y] = [branch(), branch()];
+      plans.set(x, {
+        candidates: [{ ...candidate(x, y, 'none'), openFindings: true }],
+        declined: 0,
+      });
+      const runs: boolean[] = [];
+      answer = (request) => {
+        runs.push(request.escalated);
+        return analysed(request, request.escalated ? 'c:slot' : 'c', true);
+      };
+
+      await changed(x);
+      clock.advance(2_000);
+      await settle();
+
+      expect(published('run.escalated')[0]!.payload).toMatchObject({ reason: 'open-findings' });
+      expect(runs).toEqual([false, true]);
+    });
+
+    it('answers a check of a pair it makes hot with the run in the slot', async () => {
+      make();
+      answer = (request) => analysed(request, request.escalated ? 'c:slot' : 'c', true);
+
+      const outcome = await scheduler.check(candidate(branch(), branch(), 'file'));
+
+      expect(outcome).toMatchObject({ kind: 'landed', result: { contentKey: 'c:slot' } });
+      // Waited on, so ahead of the queue like the check it answers.
+      expect(published('pair.scheduled').at(-1)!.payload).toMatchObject({ reason: 'escalated' });
+    });
+
     it('gives a pair it defers no slot, and no run in one', async () => {
       make({ poolSize: 1 });
       const first = clean('file');

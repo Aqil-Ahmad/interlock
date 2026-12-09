@@ -126,6 +126,19 @@ describe('typecheckFindingKey', () => {
     expect(typecheckFindingKey(finding({ symbol: null }))).not.toBeNull();
   });
 
+  it('tells two breaks in one file with no trail apart by message, not by line', () => {
+    const at = (line: number, name: string) =>
+      typecheckFindingKey(
+        finding({
+          symbol: null,
+          lineB: line,
+          output: `src/support.ts(${String(line)},10): error TS2304: Cannot find name '${name}'.`,
+        }),
+      );
+    expect(at(4, 'refund')).not.toBe(at(9, 'charge'));
+    expect(at(4, 'refund')).toBe(at(40, 'refund'));
+  });
+
   it('is no key for another kind, or for one with no compiler output', () => {
     expect(typecheckFindingKey(finding({ kind: 'textual' }))).toBeNull();
     expect(typecheckFindingKey(finding({ evidence: [] }))).toBeNull();

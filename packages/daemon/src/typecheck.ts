@@ -70,7 +70,14 @@ export function openTypecheck(options: TypecheckOptions): Typecheck {
     analyzers: [...ANALYZER_PIPELINE, createTypecheckAnalyzer({ differ })],
     pool: (repo, shadow) => {
       const known = pools.get(repo.id);
-      if (known?.shadow === shadow) return known.pool;
+      // A refresh hands back a new object for the same clone; only a rebuilt
+      // one, at another generation, has none of the slots the pool made.
+      if (
+        known?.shadow.rootPath === shadow.rootPath &&
+        known.shadow.generation === shadow.generation
+      ) {
+        return known.pool;
+      }
       const pool = createWorktreePool(shadow, {
         runner,
         dataDir: config.dataDir,

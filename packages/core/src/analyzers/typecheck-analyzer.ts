@@ -226,7 +226,9 @@ export function typecheckFindingKey(finding: Finding): string | null {
     finding.rule,
     ...pair,
     output.locations[0]?.path ?? null,
-    trail?.steps[0]?.symbol ?? null,
+    // With no name to tell two breaks in one file apart, the message does: it
+    // names what the compiler could not resolve, and carries no position.
+    trail?.steps[0]?.symbol ?? withoutPosition(output.output),
     COMPILER_CODE.exec(output.output)?.[1] ?? null,
   ]);
 }
@@ -246,8 +248,13 @@ export function typecheckFindingContent(finding: Finding): string | null {
     .filter((evidence): evidence is SpanEvidence => evidence.type === 'span')
     .map((span): [string, string, string] => [span.branchRefId, span.path, span.excerpt])
     .sort((one, two) => (JSON.stringify(one) < JSON.stringify(two) ? -1 : 1));
-  const message = output.output.replace(/^[^:\n]*\(\d+,\d+\): /u, '');
+  const message = withoutPosition(output.output);
   return createHash('sha256')
     .update(JSON.stringify([message, spans]))
     .digest('hex');
+}
+
+/** The compiler's message with the `file(line,col): ` it opens with taken out. */
+function withoutPosition(output: string): string {
+  return output.replace(/^[^:\n]*\(\d+,\d+\): /u, '');
 }

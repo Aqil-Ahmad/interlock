@@ -142,11 +142,12 @@ describe('openTypecheck', () => {
     await typecheck.close();
   });
 
-  it('keeps one pool per shadow, and makes another for a shadow rebuilt', async () => {
+  it('keeps one pool per clone, refreshed or not, and makes another for a clone rebuilt', async () => {
     const typecheck = open();
     const pool = typecheck.pool(repo, shadow);
     expect(typecheck.pool(repo, shadow)).toBe(pool);
-    expect(typecheck.pool(repo, { ...shadow })).not.toBe(pool);
+    expect(typecheck.pool(repo, { ...shadow })).toBe(pool);
+    expect(typecheck.pool(repo, { ...shadow, generation: 'rebuilt' })).not.toBe(pool);
     await typecheck.close();
   });
 

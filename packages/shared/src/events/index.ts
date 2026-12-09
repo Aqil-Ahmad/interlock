@@ -175,8 +175,11 @@ export interface RunEscalated extends EventBase {
   readonly type: 'run.escalated';
   readonly runId: SpeculativeRunId;
   readonly mergePairId: MergePairId;
-  /** The overlap that justified it; a clean merge with none never escalates. */
-  readonly reason: 'common-file' | 'common-directory';
+  /**
+   * The overlap that justified it, or a Finding the pair still holds; a clean
+   * merge with neither never escalates.
+   */
+  readonly reason: 'common-file' | 'common-directory' | 'open-findings';
   /** The hot pair whose slot this took, when the set was full. */
   readonly evicted: MergePairId | null;
 }

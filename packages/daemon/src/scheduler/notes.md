@@ -257,7 +257,15 @@ duplicate of it.
 Escalation is decided after a run, from what it merged, so the run that earns a
 slot ran without one. A pair newly in the set is therefore queued again at
 once, `pair.scheduled` with reason `escalated`, caused by its `run.escalated`;
-every later run of it, while it stays hot, is escalated from the start.
+every later run of it, while it stays hot, is escalated from the start. A check
+waiting on the run that earned the slot is handed to that follow-up, and
+answered by it: the first run never type-checked the merge, so answering then
+would call it clean.
+
+A pair holding an open Finding escalates whatever its overlap, with reason
+`open-findings`. The hot set is memory and starts empty after a restart, and an
+edit that undoes the change behind a type error can take the overlap with it;
+either way only a run in the slot can see the error gone and resolve it.
 
 Escalated pairs claim one of the pool's slots, and the scheduler keeps that set
 itself, pool-sized. A newcomer displaces a hot pair only if it overlaps more, or

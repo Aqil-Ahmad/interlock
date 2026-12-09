@@ -406,7 +406,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     candidate: PairCandidate,
     reason: 'branch-moved' | 'manual' | 'retry' | 'escalated',
     cause: EventId | null,
-    waiter?: Waiter,
+    waiters: readonly Waiter[] = [],
   ): Promise<boolean> => {
     // A run landing after `stop` would otherwise queue its retry, and publish
     // it, into a scheduler nothing will ever pump again.
@@ -430,7 +430,9 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       },
       cause === null ? {} : { causedBy: cause },
     );
-    const manual = reason === 'manual';
+    // A person waits on a manual entry, and on a follow-up a check was handed
+    // to: either starts ahead of the queue.
+    const manual = reason === 'manual' || waiters.length > 0;
     let queued = queue.get(key);
     if (queued === undefined) {
       queued = { candidate, cause: scheduled, enqueuedAt: clock.now(), manual, waiters: [] };
@@ -443,7 +445,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     }
     // In the same turn as the entry, so no pump in between can launch it
     // without the check that asked for it.
-    if (waiter !== undefined) queued.waiters.push(waiter);
+    queued.waiters.push(...waiters);
     counts.maxQueueDepth = Math.max(counts.maxQueueDepth, queue.size);
     return true;
   };
@@ -513,10 +515,14 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     })
       .then(
         async (result) => {
-          // Told before the outcome is handled: a retry it queues is a new
-          // entry, and a check that wants another run asks for its own.
-          for (const waiter of waiters) waiter.resolve({ kind: 'landed', result });
-          await land(candidate, result, cause);
+          // Told after the outcome is handled, and only if it handed them on to
+          // nothing: a pair this run made hot is checked again in its slot, and
+          // a check answered now would call clean a merge nothing has
+          // type-checked. A retry it queues is a new entry, and a check that
+          // wants another run asks for its own.
+          if (!(await land(candidate, result, cause, waiters))) {
+            for (const waiter of waiters) waiter.resolve({ kind: 'landed', result });
+          }
         },
         async (error: unknown) => {
           for (const waiter of waiters) waiter.resolve({ kind: 'failed', error });
@@ -533,12 +539,16 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     running.set(key, { candidate, controller, done, waiters });
   };
 
-  /** `cause` is the `pair.scheduled` the run answered, which a retry follows from. */
+  /**
+   * `cause` is the `pair.scheduled` the run answered, which a retry follows
+   * from. True when `waiters` were handed on to a run of their own.
+   */
   const land = async (
     candidate: PairCandidate,
     result: PairRunResult,
     cause: EventId,
-  ): Promise<void> => {
+    waiters: readonly Waiter[],
+  ): Promise<boolean> => {
     const key = candidate.pair.key;
     if (result.kind !== 'infra-failure') {
       backoff.delete(key);
@@ -551,22 +561,22 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
         analysedAt.set(key, result.contentKey);
         if (result.clean) {
           counts.clean += 1;
-          await escalate(candidate, result.runId, result.finished);
+          return escalate(candidate, result.runId, result.finished, waiters);
         }
-        return;
+        return false;
       case 'duplicate':
         counts.duplicates += 1;
-        return;
+        return false;
       case 'superseded':
         counts.superseded += 1;
-        return;
+        return false;
       case 'skipped':
         counts.skipped += 1;
         log.debug('pair skipped', { mergePairId: candidate.pair.id, reason: result.reason });
-        return;
+        return false;
       case 'infra-failure':
         await backOff(candidate, cause, result.component, 'INFRA_FAILURE', result.message);
-        return;
+        return false;
     }
   };
 
@@ -649,9 +659,21 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     candidate: PairCandidate,
     runId: SpeculativeRunId,
     finished: EventId,
-  ): Promise<void> => {
+    waiters: readonly Waiter[],
+  ): Promise<boolean> => {
     const tier = candidate.overlap.tier;
-    if (tier !== 'file' && tier !== 'directory') return;
+    // A pair holding a Finding is escalated whatever its overlap: only a run in
+    // its slot can resolve a type error, and undoing the edit behind one is
+    // exactly what takes the overlap away — after a restart, with nothing hot.
+    const reason =
+      tier === 'file'
+        ? 'common-file'
+        : tier === 'directory'
+          ? 'common-directory'
+          : candidate.openFindings
+            ? 'open-findings'
+            : null;
+    if (reason === null) return false;
     const key = candidate.pair.key;
     const now = clock.now();
 
@@ -668,7 +690,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
             now - victim[1].lastUsedAt > HOT_IDLE_MS);
         if (victim === null || !displaces) {
           counts.deferred += 1;
-          return;
+          return false;
         }
         hot.delete(victim[0]);
         evicted = victim[1];
@@ -685,7 +707,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
         at: new Date(now).toISOString(),
         runId,
         mergePairId: candidate.pair.id,
-        reason: tier === 'file' ? 'common-file' : 'common-directory',
+        reason,
         evicted: evicted?.pair.id ?? null,
       },
       { causedBy: finished },
@@ -693,7 +715,10 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     // Newly hot: the run that earned the slot ran without one, so the content
     // it merged has not been checked in it. Its next run has the slot, and is
     // keyed apart from the one that did not, so it is not a duplicate.
-    if (current === undefined) await enqueue(candidate, 'escalated', escalated);
+    // Waiters go with it: the run they asked for is not the whole answer.
+    if (current !== undefined) return false;
+    await enqueue(candidate, 'escalated', escalated, waiters);
+    return waiters.length > 0;
   };
 
   /** The hot pair least worth keeping: lowest overlap, then longest unused. */
@@ -785,7 +810,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       const outcome = new Promise<CheckOutcome>((resolve, reject) => {
         waiter = { resolve, reject };
       });
-      if (!(await enqueue(candidate, 'manual', null, waiter))) throw stopping();
+      if (!(await enqueue(candidate, 'manual', null, [waiter]))) throw stopping();
       pump();
       return outcome;
     },
