@@ -42,6 +42,14 @@ export interface Analyzer {
   readonly version: number;
 
   /**
+   * The tools besides git that a verdict of this analyzer comes through, each
+   * named with its version — `typescript 6.0.3`. Part of the key its verdicts
+   * are cached under, so an upgrade judges content again rather than serve
+   * what the old tool said.
+   */
+  readonly tools?: readonly string[];
+
+  /**
    * Whether this analyzer reads the merged tree from disk, in the pair's pool
    * slot (`context.slot`).
    *
@@ -50,6 +58,9 @@ export interface Analyzer {
    * and an analyzer that needs it cannot run then. The pipeline answers that
    * case `infra-failure` without calling `analyze`, rather than trust whatever
    * an analyzer handed a null slot would say — `clean`, most likely.
+   *
+   * A slot is a pair's only after the scheduler escalates it, so a run of a
+   * pair it has not leaves these analyzers out, and judges nothing they would.
    */
   readonly needsSlot: boolean;
 
@@ -83,6 +94,11 @@ export interface AnalyzerContext {
    * host.
    */
   readonly slot: PoolSlot | null;
+  /**
+   * The checkout whose installed dependencies a check in the slot borrows, and
+   * its tree captured into the shadow. Given with a slot, and only then.
+   */
+  readonly dependencies?: { readonly root: string; readonly treeOid: string };
   /** Reads the shadow; `mergeRequest.shadow` is the only repository it is given. */
   readonly runner: GitRunner;
   readonly logger: Logger;

@@ -1749,6 +1749,16 @@ function loadCompiler(): Promise<Compiler> {
 }
 
 /**
+ * Load the compiler attribution parses with, ahead of the first attribution.
+ *
+ * About 360 ms once per process, on whatever thread asks: a daemon that leaves
+ * it to the first diagnostic pays it inside a run, holding its thread there.
+ */
+export async function loadAttributionCompiler(): Promise<void> {
+  await loadCompiler();
+}
+
+/**
  * Attribute each diagnostic of a merged tree to the branches that caused it.
  *
  * Reads the merged tree, the merge base, both sides and each ChangeSet's own

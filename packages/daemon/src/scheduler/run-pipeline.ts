@@ -1,6 +1,8 @@
 import {
   ANALYZER_PIPELINE,
   CLEAN,
+  findingContent,
+  findingKey,
   infraFailure,
   infraFailureFrom,
   captureDirtyState,
@@ -14,16 +16,17 @@ import {
   openUserRepo,
   runRequired,
   speculativeMerge,
-  textualFindingContent,
-  textualFindingKey,
 } from '@interlock/core';
 import type {
   Analyzer,
   AnalyzerContext,
   AnalyzerOutcome,
   GitRunner,
+  PoolSlot,
   ShadowRepo,
+  SpeculativeMergeResult,
   UserRepo,
+  WorktreePool,
 } from '@interlock/core';
 import {
   InterlockError,
@@ -47,6 +50,7 @@ import type {
   MergeOutcome,
   MergePair,
   MergePairId,
+  MergePairKey,
   Repo,
   RepoId,
   SnapshotId,
@@ -117,6 +121,21 @@ export interface RunPipelineOptions {
   readonly commitReuseMs?: number;
   /** The analyzers a run runs, in order: {@link ANALYZER_PIPELINE} unless given. */
   readonly analyzers?: readonly Analyzer[];
+  /**
+   * Where an escalated run's slot analyzers find the merged tree on disk.
+   * Without it, an escalated run's slot analyzers have no slot to run in, and
+   * say so as infrastructure.
+   */
+  readonly slots?: SlotProvider;
+}
+
+/**
+ * The worktree pools escalated runs check in, one per repository, and the
+ * checkout whose installed dependencies a check borrows.
+ */
+export interface SlotProvider {
+  /** The repository's pool, over the shadow the run merges in. */
+  pool(repo: Repo, shadow: ShadowRepo): WorktreePool;
 }
 
 /** A branch's content as the watcher last announced it. */
@@ -199,6 +218,7 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
   const build = options.build ?? analysisBuildId();
   const commitReuseMs = options.commitReuseMs ?? SNAPSHOT_COMMIT_REUSE_MS;
   const analyzers = options.analyzers ?? ANALYZER_PIPELINE;
+  const slots = options.slots;
   const log = (options.logger ?? silentLogger).child('run-pipeline');
 
   const announced = new Map<BranchRefId, Announced>();
@@ -374,6 +394,58 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
    * here, once, which is the whole remedy for `SNAPSHOT_STALE`. The side that
    * comes back may then be different content from the one identified.
    */
+  /**
+   * Run `analyse` in the pair's pool slot, the merged tree written into it.
+   *
+   * A pair whose dependency files differ from the installed tree gets no slot,
+   * so a check cannot read declarations its tree does not match: its slot
+   * analyzers run without one, which the pipeline answers as infrastructure —
+   * install, and the retry finds a slot — never as clean.
+   */
+  const inSlot = async <T>(
+    repo: Repo,
+    handle: UserRepo,
+    shadow: ShadowRepo,
+    key: MergePairKey,
+    mergeRequest: { readonly commitA: string; readonly commitB: string },
+    merged: SpeculativeMergeResult,
+    analyse: (slot: PoolSlot | null, dependencies: AnalyzerContext['dependencies']) => Promise<T>,
+  ): Promise<T> => {
+    const dependencies = {
+      root: repo.rootPath,
+      treeOid: await installedTreeOf(repo, handle, shadow),
+    };
+    const held = await slots!.pool(repo, shadow).withSlot(
+      {
+        key,
+        commitA: mergeRequest.commitA,
+        commitB: mergeRequest.commitB,
+        merged,
+        dependencyTreeOid: dependencies.treeOid,
+      },
+      (slot) => analyse(slot, dependencies),
+    );
+    if (held.kind === 'ran') return held.value;
+    log.info('pair given no slot: its dependency files differ from the installed tree', {
+      repoId: repo.id,
+      files: held.paths.length,
+    });
+    return analyse(null, undefined);
+  };
+
+  /**
+   * The tree of the checkout a slot check borrows installed packages from — the
+   * repository's own — captured into the shadow as it stands, uncommitted
+   * edits included: what is installed follows the manifest on disk, not the
+   * one at `HEAD`.
+   */
+  const installedTreeOf = async (
+    repo: Repo,
+    handle: UserRepo,
+    shadow: ShadowRepo,
+  ): Promise<string> =>
+    (await captureDirtyState(repo.rootPath, handle, { runner, objectStore: shadow })).treeOid;
+
   const materialise = async (
     repo: Repo,
     handle: UserRepo,
@@ -608,6 +680,12 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
     const base = await baseOf(handle, idA.headSha, idB.headSha);
     if (base === null) return { kind: 'skipped', reason: 'unrelated' };
 
+    // A pair the scheduler has not escalated has no slot: its run leaves the
+    // slot analyzers out, and its key is the key of what did run, so the
+    // escalated run of the same content is new rather than a duplicate of it.
+    const active = request.escalated
+      ? analyzers
+      : analyzers.filter((analyzer) => !analyzer.needsSlot);
     const tools = await toolsOf(shadow);
     const keyUnder =
       (fingerprint: string) =>
@@ -623,13 +701,22 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
         });
     // The run's key covers every analyzer in the pipeline, so adding one, or
     // bumping any one's version, makes content already judged new again.
-    const keyOf = keyUnder(pipelineFingerprint(analyzers, tools));
+    const keyOf = keyUnder(
+      pipelineFingerprint(active, [
+        ...tools,
+        ...active.flatMap((analyzer) => analyzer.tools ?? []),
+      ]),
+    );
     // Each analyzer's verdict is cached under its own fingerprint: one
     // analyzer's change leaves the others' verdicts standing.
     const verdictKeysOf = (a: Identified, b: Identified, mergeBaseSha: string): string[] =>
-      analyzers.map((analyzer) =>
+      active.map((analyzer) =>
         keyUnder(
-          toolchainFingerprint({ analyzer: analyzer.name, version: analyzer.version, tools }),
+          toolchainFingerprint({
+            analyzer: analyzer.name,
+            version: analyzer.version,
+            tools: [...tools, ...(analyzer.tools ?? [])],
+          }),
         )(a, b, mergeBaseSha),
       );
 
@@ -708,62 +795,80 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
         changeSetB: sideB.changeSet,
         mergeRequest,
         merged,
-        // Nothing here runs in a slot until a semantic analyzer does.
         slot: null,
         runner,
         logger: log,
         signal,
       };
-      const mergeOutcome = {
-        clean: merged.clean,
-        conflictedPaths: merged.conflictedPaths,
-        // The merge writes a tree and no commit; a commit is made only for a
-        // slot of the worktree pool.
-        mergedSha: null,
+
+      /** Every active analyzer in order, in `slot` if there is one; a run that ends early says how. */
+      const analyse = async (
+        slot: PoolSlot | null,
+        dependencies: AnalyzerContext['dependencies'],
+      ): Promise<{ readonly ran: Ran[]; readonly mergeOutcome: MergeOutcome } | PairRunResult> => {
+        const mergeOutcome: MergeOutcome = {
+          clean: merged.clean,
+          conflictedPaths: merged.conflictedPaths,
+          // The merge writes a tree and no commit; a commit is made only for
+          // a slot of the worktree pool.
+          mergedSha: slot?.commitSha ?? null,
+        };
+        const within: AnalyzerContext =
+          slot === null || dependencies === undefined
+            ? context
+            : { ...context, slot, dependencies };
+        const ran: Ran[] = [];
+        for (const analyzer of active) {
+          // Between analyzers, not before the first: a run superseded during
+          // its merge still reaches its discard point with what it found.
+          if (ran.length > 0 && signal.aborted) {
+            await finish('superseded', { mergeOutcome });
+            return { kind: 'superseded' };
+          }
+          const startedAt = Date.now();
+          const outcome = await judge(analyzer, within);
+          const durationMs = Date.now() - startedAt;
+          const event = await bus.publish(
+            {
+              type: 'run.analyzer-completed',
+              repoId: repo.id,
+              at: new Date().toISOString(),
+              runId: run.id,
+              analyzer: analyzer.kind,
+              verdict: outcome.verdict,
+              durationMs,
+            },
+            { causedBy: mergedEvent },
+          );
+          // A timeout judged nothing, as an infra failure judged nothing:
+          // either left in `ran` would complete the run, and a completed run
+          // marks its content analysed, so the pair would not be looked at
+          // again until a branch moved — an unrun check standing in for a
+          // clean one.
+          if (outcome.verdict === 'infra-failure' || outcome.verdict === 'timeout') {
+            await finish('failed', { mergeOutcome });
+            return {
+              kind: 'infra-failure',
+              component: `analyzer:${analyzer.name}`,
+              message: redact(
+                outcome.diagnostic ??
+                  (outcome.verdict === 'timeout'
+                    ? `the ${analyzer.name} analyzer timed out`
+                    : `the ${analyzer.name} analyzer could not run`),
+              ),
+            };
+          }
+          ran.push({ analyzer, outcome, durationMs, event });
+        }
+        return { ran, mergeOutcome };
       };
 
-      const ran: Ran[] = [];
-      for (const analyzer of analyzers) {
-        // Between analyzers, not before the first: a run superseded during its
-        // merge still reaches its discard point below with what it found.
-        if (ran.length > 0 && signal.aborted) {
-          await finish('superseded', { mergeOutcome });
-          return { kind: 'superseded' };
-        }
-        const startedAt = Date.now();
-        const outcome = await judge(analyzer, context);
-        const durationMs = Date.now() - startedAt;
-        const event = await bus.publish(
-          {
-            type: 'run.analyzer-completed',
-            repoId: repo.id,
-            at: new Date().toISOString(),
-            runId: run.id,
-            analyzer: analyzer.kind,
-            verdict: outcome.verdict,
-            durationMs,
-          },
-          { causedBy: mergedEvent },
-        );
-        // A timeout judged nothing, as an infra failure judged nothing: either
-        // left in `ran` would complete the run, and a completed run marks its
-        // content analysed, so the pair would not be looked at again until a
-        // branch moved — an unrun check standing in for a clean one.
-        if (outcome.verdict === 'infra-failure' || outcome.verdict === 'timeout') {
-          await finish('failed', { mergeOutcome });
-          return {
-            kind: 'infra-failure',
-            component: `analyzer:${analyzer.name}`,
-            message: redact(
-              outcome.diagnostic ??
-                (outcome.verdict === 'timeout'
-                  ? `the ${analyzer.name} analyzer timed out`
-                  : `the ${analyzer.name} analyzer could not run`),
-            ),
-          };
-        }
-        ran.push({ analyzer, outcome, durationMs, event });
-      }
+      const analysis =
+        slots !== undefined && merged.clean && active.some((analyzer) => analyzer.needsSlot)
+          ? await inSlot(repo, handle, shadow, pair.key, mergeRequest, merged, analyse)
+          : await analyse(null, undefined);
+      if ('kind' in analysis) return analysis;
+      const { ran, mergeOutcome } = analysis;
 
       // The discard point: a branch in this pair moved while it ran, so what it
       // found describes content that is already gone.
@@ -1033,7 +1138,7 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
    * Write a run's Findings over the pair's open and dismissed ones.
    *
    * The same conflict is found on every run while both branches sit still, so a
-   * Finding that matches an open one by `textualFindingKey` takes over that
+   * Finding that matches an open one by `findingKey` takes over that
    * one's id, `firstSeenAt` and run — a Finding belongs to the run that raised
    * it, which the store keeps while the Finding is open — rather than opening a
    * duplicate. An open one the run did not reproduce is resolved.
@@ -1058,29 +1163,29 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
         throw new Error(`a ${finding.kind} Finding came from no analyzer that ran`);
       }
     }
-    // Only textual Findings have a key to be matched by, so only they are
-    // reconciled against what is open, and only when the textual analyzer ran.
-    const cause = causes.get('textual');
+    // Each kind only where its analyzer ran: a run that left the typecheck
+    // analyzer out — a pair not escalated — knows nothing of the type errors
+    // already open on the pair, and must neither resolve nor end them.
     const now = new Date().toISOString();
     const ofPair = (finding: Finding): boolean =>
-      cause !== undefined &&
-      finding.kind === 'textual' &&
+      causes.has(finding.kind) &&
+      findingKey(finding) !== null &&
       makePairKey(finding.attribution.branchA, finding.attribution.branchB) === pair.key;
     const open = (await store.listOpenFindings(repoId)).filter(ofPair);
-    const byKey = new Map(open.map((finding) => [textualFindingKey(finding), finding]));
+    const byKey = new Map(open.map((finding) => [findingKey(finding), finding]));
     const dismissed = (await store.listDismissedFindings(repoId)).filter(ofPair);
     const holding = new Set<Finding['id']>();
 
     const ids = new Map<Finding, Finding['id']>();
     for (const finding of found) {
-      const key = textualFindingKey(finding);
-      const content = textualFindingContent(finding);
+      const key = findingKey(finding);
+      const content = findingContent(finding);
       const judged = dismissed.find(
         (dismissal) =>
           key !== null &&
           content !== null &&
-          textualFindingKey(dismissal) === key &&
-          textualFindingContent(dismissal) === content,
+          findingKey(dismissal) === key &&
+          findingContent(dismissal) === content,
       );
       if (judged !== undefined) {
         holding.add(judged.id);
@@ -1131,7 +1236,7 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
           findingId: gone.id,
           reason: 'no-longer-reproduces',
         },
-        { causedBy: cause! },
+        { causedBy: causes.get(gone.kind)! },
       );
     }
 
@@ -1146,7 +1251,7 @@ export function createRunPipeline(options: RunPipelineOptions): RunPipeline {
           findingId: dismissal.id,
           reason: 'no-longer-reproduces',
         },
-        { causedBy: cause! },
+        { causedBy: causes.get(dismissal.kind)! },
       );
     }
     return ids;

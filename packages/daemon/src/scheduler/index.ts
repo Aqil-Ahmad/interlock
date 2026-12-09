@@ -54,6 +54,11 @@ export interface PairRunRequest {
   /** The `pair.scheduled` event this run answers, so its events trace back. */
   readonly cause: EventId;
   /**
+   * The pair holds one of the pool's slots: its run checks in the slot as well
+   * as merging. Decided when the run starts, from the hot set.
+   */
+  readonly escalated: boolean;
+  /**
    * False when this pair has already been analysed to completion at this
    * identity: the two sides' trees and the merge base, and what judged them —
    * the key its verdict is cached under.
@@ -399,7 +404,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
 
   const enqueue = async (
     candidate: PairCandidate,
-    reason: 'branch-moved' | 'manual' | 'retry',
+    reason: 'branch-moved' | 'manual' | 'retry' | 'escalated',
     cause: EventId | null,
     waiter?: Waiter,
   ): Promise<boolean> => {
@@ -498,6 +503,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       candidate,
       priority,
       cause,
+      escalated: hot.has(key),
       isNew: (contentKey) => analysedAt.get(key) !== contentKey,
     };
     // Wrapped so a run that throws before returning a promise lands like one
@@ -672,7 +678,7 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
     }
 
     counts.escalations += 1;
-    await bus.publish(
+    const escalated = await bus.publish(
       {
         type: 'run.escalated',
         repoId: candidate.pair.repoId,
@@ -684,6 +690,10 @@ export function createScheduler(options: SchedulerOptions): Scheduler {
       },
       { causedBy: finished },
     );
+    // Newly hot: the run that earned the slot ran without one, so the content
+    // it merged has not been checked in it. Its next run has the slot, and is
+    // keyed apart from the one that did not, so it is not a duplicate.
+    if (current === undefined) await enqueue(candidate, 'escalated', escalated);
   };
 
   /** The hot pair least worth keeping: lowest overlap, then longest unused. */

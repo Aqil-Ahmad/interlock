@@ -86,10 +86,13 @@ describe('run pipeline', () => {
     (await store.listBranchRefs((await repo()).id)).find((branch) => branch.name === name)!;
 
   let lastKey: string | null;
+  /** Whether the scheduler would have the pair in a slot: yes, unless a test says not. */
+  let escalated: boolean;
   const request = (candidate: PairCandidate, cause: EventId = ulid<EventId>()): PairRunRequest => ({
     candidate,
     priority: 30,
     cause,
+    escalated,
     isNew: (key) => key !== lastKey,
   });
 
@@ -169,6 +172,7 @@ describe('run pipeline', () => {
     warnings = [];
     pipeline = build();
     lastKey = null;
+    escalated = true;
   });
 
   afterEach(async () => {

@@ -133,7 +133,7 @@ export interface PairScheduled extends EventBase {
   readonly type: 'pair.scheduled';
   readonly mergePairId: MergePairId;
   readonly priority: number;
-  readonly reason: 'new-pair' | 'branch-moved' | 'overlap' | 'manual' | 'retry';
+  readonly reason: 'new-pair' | 'branch-moved' | 'overlap' | 'manual' | 'retry' | 'escalated';
 }
 
 export interface RunStarted extends EventBase {

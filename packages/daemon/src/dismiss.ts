@@ -1,4 +1,4 @@
-import { textualFindingContent, textualFindingKey } from '@interlock/core';
+import { findingContent, findingKey } from '@interlock/core';
 import {
   DISMISSAL_REASONS,
   InterlockError,
@@ -115,7 +115,7 @@ export function createDismissals(options: DismissalsOptions): Dismissals {
     // Refused rather than dismissed alone: a dismissal that cannot recognise
     // its conflict on the next run would last one run, and the Finding would
     // be raised again under a new id.
-    if (textualFindingKey(finding) === null || textualFindingContent(finding) === null) {
+    if (findingKey(finding) === null || findingContent(finding) === null) {
       throw notDismissable(id, 'The Finding has nothing to recognise its conflict by again');
     }
     if (finding.status === 'resolved') {
