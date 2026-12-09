@@ -573,11 +573,12 @@ _which branch caused which half_ of each one.
   and reconciliation keys for typecheck Findings — both the typecheck
   analyzer's, which decides what a Finding's identity is.
 
-- [ ] **Typecheck analyzer**
-      **Files:** `packages/core/src/analyzers/` (the analyzer, its reconciliation key, `ANALYZER_PIPELINE`), `packages/daemon/src/` (the registry, reconciliation, dismissal)
-      **What:** join the three steps above into an analyzer in `ANALYZER_PIPELINE`: type-check the merged slot, keep what the baseline differ says the merge introduced, and attribute that. The daemon constructs the type-check registry, lets a slot's service go through the pool's `onEvict`, and closes it on stop. Gathered here from the tasks above, which each left one of these to it.
+- [ ] **Typecheck analyzer in the pipeline**
+      **Files:** `packages/core/src/analyzers/` (the analyzer, its reconciliation key, `analyzers/index.ts`), `packages/daemon/src/` (the registry and the differ, `scheduler/run-pipeline.ts`, reconciliation, dismissal), `eval/` (its floor)
+      **What:** join the baseline differ and the attribution engine into an analyzer in `ANALYZER_PIPELINE`: type-check the merged slot, keep what the baseline differ says the merge introduced, and attribute that. A merge-induced diagnostic becomes a Finding with both spans, a configuration error only in the merge one of its own rule, and an unavailable tree `infra-failure`. The daemon constructs the registry and the differ, lets a slot's service go through the pool's `onEvict`, and stops both on `close()`. Gathered here from the tasks above, which each left one of these to it.
 
   **Done when:**
+  - the M3 demo case is a Finding in a daemon run, and the twins are clean;
   - attribution is given the baseline differ's output and nothing else: a
     repository whose default branch already has type errors produces no
     typecheck Finding for a merge that introduces none. Attribution makes a
@@ -596,18 +597,14 @@ _which branch caused which half_ of each one.
     config is read, with the CHANGELOG entry the typecheck runner left to this
     change;
   - the compiler's one-time load (~360 ms) happens at daemon start or in the
-    type-check worker, not on the daemon's thread in the first attribution.
+    type-check worker, not on the daemon's thread in the first attribution;
+  - its floor is in the fixture suite.
 
   **Constraints:** the key is built as the textual one is — the pair
   unordered, the rule, and what the conflict is about — never from a span's
   lines, which move whenever either branch edits above them, or from the
-  commits.
-
-- [ ] **Typecheck analyzer in the pipeline**
-      **Files:** `packages/core/src/analyzers/` (the analyzer), `analyzers/index.ts`, `packages/daemon/src/scheduler/run-pipeline.ts`, `eval/` (its floor)
-      **What:** the analyzer that combines the baseline differ with the attribution engine and joins `ANALYZER_PIPELINE`: a merge-induced diagnostic becomes a Finding with both spans, a configuration error only in the merge one of its own rule, and an unavailable tree `infra-failure`. Its toolchain fingerprint names the TypeScript version, and its Findings carry reconciliation keys. The daemon constructs the registry and the differ, wires the pool's `onEvict` to `release` and stops both on `close()`.
-      **Done when:** the M3 demo case is a Finding in a daemon run, the twins are clean, and its floor is in the fixture suite.
-      **Constraints:** adding a floor edits `eval/` and needs a human's approval (hard rule 6) before it is made.
+  commits. Adding a floor edits `eval/` and needs a human's approval (hard
+  rule 6) before it is made.
 
 - [ ] **Build analyzer**
       **Files:** `packages/core/src/analyzers/build.ts`
