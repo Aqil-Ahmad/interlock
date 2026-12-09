@@ -12,7 +12,13 @@ import {
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
-import { CLEAN, createGitRunner, infraFailure, textualAnalyzer } from '@interlock/core';
+import {
+  CLEAN,
+  createGitRunner,
+  createWorktreePool,
+  infraFailure,
+  textualAnalyzer,
+} from '@interlock/core';
 import type { Analyzer, AnalyzerContext, GitResult, GitRunner, UserRepo } from '@interlock/core';
 import { createLogger, InterlockError, makePairKey, silentLogger, ulid } from '@interlock/shared';
 import type {
@@ -22,6 +28,7 @@ import type {
   EventId,
   EventRecord,
   Finding,
+  FindingId,
   LogRecord,
   Repo,
   RepoId,
@@ -1375,6 +1382,232 @@ describe('run pipeline', () => {
       expect(openAfter).toHaveLength(1);
       expect(openAfter[0]!.id).toBe(openBefore[0]!.id);
       expect(openAfter[0]!.status).toBe('open');
+    });
+
+    describe('an escalated run', () => {
+      /** A type error as the typecheck analyzer raises one: keyed on its file, name and code. */
+      const typeError = (context: AnalyzerContext, excerpt = 'processRefund(id);'): Finding => {
+        const now = new Date().toISOString();
+        return {
+          id: ulid<FindingId>(),
+          runId: context.runId,
+          kind: 'typecheck',
+          rule: 'rename-vs-callsite',
+          severity: 'high',
+          confidence: 1,
+          status: 'open',
+          title: 'One branch renamed a declaration the other still references',
+          description: 'description',
+          attribution: {
+            branchA: context.branchA,
+            branchB: context.branchB,
+            originBranch: context.branchA,
+            rationale: 'rationale',
+          },
+          evidence: [
+            {
+              type: 'span',
+              branchRefId: context.branchB,
+              path: 'src/support.ts',
+              startLine: 4,
+              endLine: 4,
+              excerpt,
+            },
+            {
+              type: 'symbol-trail',
+              steps: [
+                {
+                  branchRefId: context.branchA,
+                  symbol: 'processRefund',
+                  action: 'renamed',
+                  location: { path: 'src/payments.ts', line: 1, column: 17 },
+                },
+              ],
+            },
+            {
+              type: 'process-output',
+              tool: 'typescript 6.0.3',
+              exitCode: 2,
+              output:
+                "src/support.ts(4,10): error TS2305: Module has no exported member 'processRefund'.",
+              locations: [{ path: 'src/support.ts', line: 4, column: 10 }],
+            },
+          ],
+          firstSeenAt: now,
+          updatedAt: now,
+          resolvedAt: null,
+        };
+      };
+
+      /** A slot-bound analyzer saying what `found` holds; the merge here conflicts, so it needs no slot. */
+      let found: ((context: AnalyzerContext) => Finding[]) | null;
+      const typecheck = (): Analyzer & { calls: AnalyzerContext[] } => {
+        const calls: AnalyzerContext[] = [];
+        return {
+          ...stub({ needsSlot: true }),
+          calls,
+          analyze: (context) => {
+            calls.push(context);
+            const findings = found?.(context) ?? [];
+            return Promise.resolve(
+              findings.length === 0 ? CLEAN : { verdict: 'findings' as const, findings },
+            );
+          },
+        };
+      };
+      /** New content on b, in a file the conflict is not in: a run of it is merged afresh. */
+      const moveOn = async (text: string): Promise<void> => {
+        writeFileSync(join(base, 'b', 'other.ts'), lines(text));
+        await observe();
+      };
+      const openTypeErrors = async (): Promise<Finding[]> =>
+        (await store.listOpenFindings((await repo()).id)).filter(
+          (finding) => finding.kind === 'typecheck',
+        );
+
+      beforeEach(() => {
+        found = null;
+      });
+
+      it('leaves the slot analyzers out of a run of a pair not escalated, under a key of its own', async () => {
+        const slotBound = typecheck();
+        const pipeline_ = using([textualAnalyzer, slotBound]);
+        escalated = false;
+        const unescalated = await run(new AbortController().signal, pipeline_);
+        expect(unescalated).toMatchObject({ kind: 'analysed' });
+        expect(slotBound.calls).toHaveLength(0);
+        expect(
+          published('run.analyzer-completed').map(
+            (record) => (record.payload as { analyzer: string }).analyzer,
+          ),
+        ).toEqual(['textual']);
+
+        // The same content, escalated: not a duplicate of the run that left the
+        // slot analyzers out, since it judged less.
+        escalated = true;
+        const escalatedRun = await run(new AbortController().signal, pipeline_);
+        expect(escalatedRun).toMatchObject({ kind: 'analysed' });
+        expect(slotBound.calls).toHaveLength(1);
+        expect((escalatedRun as { contentKey: string }).contentKey).not.toBe(
+          (unescalated as { contentKey: string }).contentKey,
+        );
+      });
+
+      it('keeps one type error across runs, and resolves it only on a run that looked for it', async () => {
+        const pipeline_ = using([textualAnalyzer, typecheck()]);
+        found = (context) => [typeError(context)];
+        await run(new AbortController().signal, pipeline_);
+        const [first] = await openTypeErrors();
+        expect(first).toBeDefined();
+
+        // Found again: the same Finding, not a second.
+        lastKey = null;
+        await run(new AbortController().signal, pipeline_);
+        expect((await openTypeErrors()).map((finding) => finding.id)).toEqual([first!.id]);
+
+        // A run that did not look — the pair not escalated — leaves it open.
+        found = () => [];
+        escalated = false;
+        lastKey = null;
+        await run(new AbortController().signal, pipeline_);
+        expect((await openTypeErrors()).map((finding) => finding.id)).toEqual([first!.id]);
+
+        // One that looked at new content and did not find it resolves it.
+        escalated = true;
+        await moveOn('moved on');
+        await run(new AbortController().signal, pipeline_);
+        expect(await openTypeErrors()).toEqual([]);
+        expect((await store.getFinding(first!.id))?.status).toBe('resolved');
+      });
+
+      it('holds a dismissed type error while the code it was judged at stands', async () => {
+        const pipeline_ = using([textualAnalyzer, typecheck()]);
+        const dismissals = createDismissals({ store, bus, logger: silentLogger });
+        found = (context) => [typeError(context)];
+        await run(new AbortController().signal, pipeline_);
+        const [open] = await openTypeErrors();
+        await dismissals.dismiss(open!.id, { reason: 'wrong', note: null });
+
+        lastKey = null;
+        await run(new AbortController().signal, pipeline_);
+        expect(await openTypeErrors()).toEqual([]);
+        expect((await store.getFinding(open!.id))?.status).toBe('dismissed');
+
+        // The reference rewritten: what was judged is gone, and this is new.
+        found = (context) => [typeError(context, 'processRefund(orderId, true);')];
+        await moveOn('rewritten');
+        await run(new AbortController().signal, pipeline_);
+        const [raised] = await openTypeErrors();
+        expect(raised).toBeDefined();
+        expect(raised!.id).not.toBe(open!.id);
+      });
+
+      describe('in a slot of the pool', () => {
+        const pooled = (analyzers: readonly Analyzer[]): RunPipeline => {
+          const made = createRunPipeline({
+            store,
+            bus,
+            runner,
+            shadows,
+            logger: silentLogger,
+            analyzers,
+            slots: {
+              pool: (owner, shadow) =>
+                createWorktreePool(shadow, {
+                  runner,
+                  dataDir: join(base, 'data'),
+                  repoId: owner.id,
+                }),
+            },
+          });
+          made.attach();
+          return made;
+        };
+
+        it('checks a clean merge in the pair’s slot, against the installed tree', async () => {
+          await merging(async () => {
+            const slotBound = typecheck();
+            const result = await run(
+              new AbortController().signal,
+              pooled([textualAnalyzer, slotBound]),
+            );
+
+            expect(result).toMatchObject({ kind: 'analysed', clean: true });
+            const [context] = slotBound.calls;
+            expect(context!.slot).not.toBeNull();
+            expect(context!.slot!.path.startsWith(join(base, 'data'))).toBe(true);
+            expect(context!.dependencies?.root).toBe(root);
+            const started = published('run.started').at(-1)!.payload as { runId: string };
+            expect(endOf(started.runId)).toMatchObject({ status: 'complete' });
+            expect(
+              (await store.getRun(started.runId as SpeculativeRunId))?.mergeOutcome,
+            ).toMatchObject({
+              clean: true,
+              mergedSha: context!.slot!.commitSha,
+            });
+          });
+        });
+
+        it('gives a pair whose dependency files differ from the installed tree no slot, and says so', async () => {
+          await merging(async () => {
+            writeFileSync(join(base, 'a', 'package.json'), '{ "name": "a" }\n');
+            await observe();
+            const slotBound = typecheck();
+            const result = await run(
+              new AbortController().signal,
+              pooled([textualAnalyzer, slotBound]),
+            );
+
+            expect(result).toMatchObject({
+              kind: 'infra-failure',
+              component: 'analyzer:stub',
+              message: expect.stringContaining('no pool slot') as unknown,
+            });
+            expect(slotBound.calls).toHaveLength(0);
+            rmSync(join(base, 'a', 'package.json'));
+          });
+        });
+      });
     });
 
     it('records an analyzer that does not apply as clean, without running it', async () => {

@@ -372,7 +372,7 @@ export function createDaemon(options: DaemonOptions): Daemon {
       analyzers: [...ANALYZER_PIPELINE, createTypecheckAnalyzer({ differ })],
       pool: (repo, shadow) => {
         const known = pools.get(repo.id);
-        if (known !== undefined && known.shadow === shadow) return known.pool;
+        if (known?.shadow === shadow) return known.pool;
         const pool = createWorktreePool(shadow, {
           runner,
           dataDir: config.dataDir,
