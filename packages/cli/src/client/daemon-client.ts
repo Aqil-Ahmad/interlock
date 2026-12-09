@@ -22,8 +22,9 @@ import type {
  * Everything the command needs to know about where the daemon is lives in two
  * files under the data dir: the port it bound, which is knowable nowhere else
  * when the configured port is `0`, and the token it authenticates with. Both
- * paths come from `shared` — the CLI depends on `shared` and never on `daemon`,
- * and the two would otherwise have to agree by memory.
+ * paths come from `shared` — this client reads nothing from `daemon`, whose
+ * package only `interlock daemon` loads, and the two would otherwise have to
+ * agree by memory.
  *
  * Four failures are distinct here and only one of them is "not running". A
  * remedy that says "start the daemon" to someone whose daemon is running and
@@ -52,6 +53,8 @@ export interface DaemonClient {
   budget(): Promise<BudgetReport>;
   /** Where one repository's shadow collection is, what the last cost, and whether it is failing. */
   collection(repoId: Repo['id']): Promise<CollectionState>;
+  /** Whether one repository's pairs are being judged, or are waiting out a failure to run. */
+  analysis(repoId: Repo['id']): Promise<AnalysisState>;
 }
 
 /**
@@ -90,6 +93,28 @@ export interface CollectionFailure {
   readonly failures: number;
   /** When the next attempt is. */
   readonly retryAt: string;
+  readonly reason: string;
+}
+
+/**
+ * What `GET /api/repos/:id/analysis` answers: the scheduler's backoffs, live
+ * state the daemon holds in memory, so a daemon that restarted has nothing
+ * failing until a run fails again.
+ */
+export interface AnalysisState {
+  readonly failing: AnalysisFailure | null;
+}
+
+/** Pairs whose newest run could not judge them, each backing off before it runs again. */
+export interface AnalysisFailure {
+  readonly pairs: number;
+  /** The longest streak among them: failures in a row. */
+  readonly failures: number;
+  readonly since: string;
+  /** The soonest retry. */
+  readonly retryAt: string;
+  /** What failed most recently, and why: the daemon's words, already redacted. */
+  readonly component: string;
   readonly reason: string;
 }
 
@@ -293,6 +318,11 @@ export async function connectDaemon(dataDir: string): Promise<DaemonClient> {
       const path = `/api/repos/${encoded}/collection`;
       return parseCollection((await request<{ collection?: unknown }>(path)).collection, path);
     },
+    async analysis(repoId: Repo['id']): Promise<AnalysisState> {
+      const encoded = encodeURIComponent(repoId);
+      const path = `/api/repos/${encoded}/analysis`;
+      return parseAnalysis((await request<{ analysis?: unknown }>(path)).analysis, path);
+    },
   };
 }
 
@@ -399,7 +429,7 @@ function readRuntime(dataDir: string): number {
     throw new InterlockError('DAEMON_UNREACHABLE', 'The daemon runtime file is not valid JSON', {
       cause: error,
       details: { path },
-      remedy: `Delete ${path} and start the daemon with \`interlockd\`.`,
+      remedy: `Delete ${path} and start the daemon with \`interlock daemon start\`.`,
     });
   }
 
@@ -407,7 +437,7 @@ function readRuntime(dataDir: string): number {
   if (typeof port !== 'number' || !Number.isInteger(port) || port < 1 || port > 65_535) {
     throw new InterlockError('DAEMON_UNREACHABLE', 'The daemon runtime file names no valid port', {
       details: { path },
-      remedy: `Delete ${path} and start the daemon with \`interlockd\`.`,
+      remedy: `Delete ${path} and start the daemon with \`interlock daemon start\`.`,
     });
   }
   return port;
@@ -464,7 +494,8 @@ function notStarted(dataDir: string, cause: unknown): InterlockError {
   return new InterlockError('DAEMON_UNREACHABLE', 'No daemon is running for this data directory', {
     cause,
     details: { dataDir },
-    remedy: 'Start it with `interlockd`, or pass --data-dir if it is running elsewhere.',
+    remedy:
+      'Start it with `interlock daemon start`, or pass --data-dir if it is running elsewhere.',
   });
 }
 
@@ -473,7 +504,7 @@ function notRunning(dataDir: string, port: number, cause: unknown): InterlockErr
     cause,
     details: { dataDir, port },
     remedy:
-      'The daemon is not running, or it stopped without cleaning up. Start it with `interlockd`.',
+      'The daemon is not running, or it stopped without cleaning up. Start it with `interlock daemon start`.',
   });
 }
 
@@ -511,4 +542,50 @@ async function failure(response: Response, path: string): Promise<InterlockError
     details: { path, status: response.status },
     ...(remedy === undefined ? {} : { remedy }),
   });
+}
+
+/**
+ * The analysis record, checked field by field, for the reason the collection
+ * is: its counts are printed and its instants parsed.
+ *
+ * @throws InterlockError `API_REQUEST_INVALID` naming the field that is wrong.
+ */
+export function parseAnalysis(value: unknown, path: string): AnalysisState {
+  const invalid = (field: string): InterlockError =>
+    new InterlockError('API_REQUEST_INVALID', 'The daemon sent a malformed analysis state', {
+      details: { path, field },
+      remedy: 'Restart the daemon from the same build as this command.',
+    });
+  const isRecord = (candidate: unknown): candidate is Record<string, unknown> =>
+    typeof candidate === 'object' && candidate !== null && !Array.isArray(candidate);
+  // A failure is at least one pair and at least one attempt, or it is not one.
+  const atLeastOne = (candidate: unknown, field: string): number => {
+    if (typeof candidate !== 'number' || !Number.isInteger(candidate) || candidate < 1) {
+      throw invalid(field);
+    }
+    return candidate;
+  };
+  const instant = (candidate: unknown, field: string): string => {
+    if (typeof candidate !== 'string' || !ISO_INSTANT.test(candidate)) throw invalid(field);
+    return candidate;
+  };
+  const text = (candidate: unknown, field: string): string => {
+    if (typeof candidate !== 'string') throw invalid(field);
+    return candidate;
+  };
+
+  if (!isRecord(value)) throw invalid('analysis');
+  if (value.failing === null) return { failing: null };
+  if (!isRecord(value.failing)) throw invalid('failing');
+  const fields = value.failing;
+  return {
+    failing: {
+      pairs: atLeastOne(fields.pairs, 'failing.pairs'),
+      failures: atLeastOne(fields.failures, 'failing.failures'),
+      since: instant(fields.since, 'failing.since'),
+      retryAt: instant(fields.retryAt, 'failing.retryAt'),
+      component: text(fields.component, 'failing.component'),
+      reason: text(fields.reason, 'failing.reason'),
+    },
+  };
 }

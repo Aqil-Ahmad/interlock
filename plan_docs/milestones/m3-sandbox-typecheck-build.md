@@ -326,11 +326,81 @@ _which branch caused which half_ of each one.
   Findings — reconciliation matches textual Findings only — and its toolchain
   fingerprint must name the TypeScript version.
 
-- [ ] **Baseline differ**
-      **Files:** `packages/core/src/analyzers/`
-      **What:** a merged tree may already be broken for reasons that have nothing to do with the merge. Check the merge-base, branch A alone, branch B alone and the merged tree, then report only diagnostics present in the merge and absent from all three.
-      **Done when:** a repository whose `main` already has type errors produces zero findings for a merge that introduces none, and a genuinely merge-induced error is still reported.
-      **Constraints:** without this every finding is polluted by pre-existing noise, and the false-positive budget is blown on day one. Four compiler runs per pair is also four times the cost, so cache aggressively — A and B alone change only when their own snapshots change.
+- [x] **Baseline differ**
+      **Files:** `packages/core/src/analyzers/baseline.ts`, `analyzers/index.ts`, `analyzers/typecheck-paths.ts` (the compiler's version), `packages/core/test/baseline.test.ts`, `packages/core/test/support/semantic-fixtures.ts`, ADR-0005 (an amendment), `docs/architecture.md`
+      **What:** a merged tree is often already broken for reasons that have nothing to do with the merge: `main` has type errors, or one branch is broken on its own. Typecheck four trees of a pair — the merge base, A alone, B alone and the merge — and keep only the diagnostics the merge has and none of the other three has. That set is what the merge caused. Not built here: attributing a diagnostic to a branch (the attribution engine), and an analyzer in `ANALYZER_PIPELINE` (the typecheck analyzer).
+
+  **Where the trees come from.** The pair's slot and its service, cycled:
+  each of the merge base, A and B that the cache does not hold is written into
+  the slot by `reset --hard` and checked, then the merge. Each step is an
+  incremental check proportional to the difference between two trees, not a
+  cold one. The slot is back on the merge before the callback returns, on every
+  path, including a cancel and a failure. That changes what ADR-0005 says a slot
+  holds, so the amendment comes before the code. Every tree is checked from the
+  shadow and the pool, never from a user's worktree.
+
+  **Identity.** Line and column move between trees, so they are not part of it.
+  A diagnostic is its code, its file, its flattened message with the tree's own
+  path taken out, and the text of the span it covers, read from the tree's
+  object, never from disk. Files are compared under one name per rename class:
+  every rename between the merge base and each of A, B and the merge, found by
+  the same rename-detecting diff a ChangeSet is made with, run in the shadow
+  over the trees actually checked. The ChangeSet itself is null for a side with
+  no worktree, and can describe another snapshot than the one checked.
+
+  **Comparison.** Multisets, per identity: the merge's copies less the most any
+  explanation without the merge allows — the base's, A's, B's, or A's and B's
+  additions together. Over-explaining only drops a copy, which is the
+  direction the false-positive rule wants.
+
+  **Configuration diagnostics** stay apart from file diagnostics. An error in
+  the configuration of the base, A or B means that tree cannot be judged. One
+  only in the merge is returned as its own list, for the analyzer to report as
+  its own rule; it is never folded into the file set.
+
+  **The cache** holds each tree's report by its tree id, the dependency
+  checkout's tree and its install identity, the compiler's version, the project
+  and the comparison's version: in memory and bounded, so no migration; a daemon restart pays one
+  check per tree again.
+
+  **Done when:**
+  - a repository whose `main` already has type errors yields no merge-induced
+    diagnostic for a merge that adds none, and a merge-induced error beside
+    them is still reported;
+  - a diagnostic already in A alone, or in B alone, is not merge-induced, even
+    when it moved lines in the merge;
+  - the three semantic pairs of `eval/fixtures/semantic.ts`, mirrored in
+    core's own test fixtures — a rename against a call to the old name, a
+    required parameter against a call without it, a moved export against an
+    import from the old module — each yield exactly one merge-induced
+    diagnostic, and their twins none;
+  - a diagnostic whose line moved because unrelated lines were added above it
+    is the same diagnostic;
+  - two copies of an error in the merge against one in the base leave one
+    merge-induced;
+  - a file renamed on one side is compared under its old name in the trees
+    that have it;
+  - each tree that cannot be checked — deps-dirty, a broken tsconfig in the
+    base, a worker crash, a timeout, an exhausted heap — makes the whole result unavailable, never "nothing
+    merge-induced", and names the tree;
+  - checking the pair again with only B changed rechecks B and the merge and
+    neither the base nor A, shown by a counter, with the four-tree and B-only
+    timings on this repository in `log.md`;
+  - a configuration error only in the merge is returned apart from the files.
+
+  **Failure modes:** a pre-existing error reported as new because its identity
+  moved — a line number in the key, a path embedding the slot, a rename seen by
+  one tree's diff and not another's; a cached report served for a tree checked
+  under another dependency tree or compiler; a slot left holding a side after a
+  cancel or a failure, so the next delta fill starts from the wrong tree; an
+  unavailable tree read as an empty report.
+
+  **Constraints:** the false-positive rule — when the comparison is unsure a
+  diagnostic is new, it is not new; missing a real one is the lesser failure.
+  Hard rule 1: `test:untouched` keeps passing. Hard rule 2: the compiler stays
+  the confined service; nothing here runs repository code. No test of the
+  typecheck runner is weakened to make room. No new dependency in `core`.
+  `eval/` is read, never imported or edited.
 
 - [x] **Attribution engine**
       **Files:** `packages/core/src/analyzers/attribution.ts`, `attribution.test.ts`, `analyzers/index.ts`, `analyzers/notes.md`, `packages/core/src/merge/conflict-classifier.ts` (its blob reader, exported to core alone), `packages/core/src/merge/index.ts`, `packages/shared/src/models/finding.ts` (the `confidence` comment), `packages/core/test/attribution.test.ts`, `packages/core/test/support/attribution-fixtures.ts`, `packages/core/test/user-repo-untouched.test.ts`, `packages/core/README.md`, `docs/architecture.md`, `docs/threat-model.md` (only if a printed field's contents change)
@@ -533,15 +603,58 @@ _which branch caused which half_ of each one.
   lines, which move whenever either branch edits above them, or from the
   commits.
 
+- [ ] **Typecheck analyzer in the pipeline**
+      **Files:** `packages/core/src/analyzers/` (the analyzer), `analyzers/index.ts`, `packages/daemon/src/scheduler/run-pipeline.ts`, `eval/` (its floor)
+      **What:** the analyzer that combines the baseline differ with the attribution engine and joins `ANALYZER_PIPELINE`: a merge-induced diagnostic becomes a Finding with both spans, a configuration error only in the merge one of its own rule, and an unavailable tree `infra-failure`. Its toolchain fingerprint names the TypeScript version, and its Findings carry reconciliation keys. The daemon constructs the registry and the differ, wires the pool's `onEvict` to `release` and stops both on `close()`.
+      **Done when:** the M3 demo case is a Finding in a daemon run, the twins are clean, and its floor is in the fixture suite.
+      **Constraints:** adding a floor edits `eval/` and needs a human's approval (hard rule 6) before it is made.
+
 - [ ] **Build analyzer**
       **Files:** `packages/core/src/analyzers/build.ts`
       **What:** the same three steps for the project's build command.
       **Done when:** a merge that typechecks but fails to build produces a Finding with the build output as evidence, redacted.
 
-- [ ] **Infra failure handling**
-      **Files:** `packages/core/src/analyzers/analyzer.ts`
-      **What:** Docker down, image missing, toolchain unknown, timeout, dependencies unavailable because the lockfile changed.
-      **Done when:** each produces `infra-failure` and is never shown to a user as a conflict. An analyzer that cannot run must not report clean.
+- [x] **Infra failure handling**
+      **Files:** `packages/core/src/analyzers/analyzer.ts`, `packages/daemon/src/scheduler/run-pipeline.ts`, `packages/daemon/src/scheduler/index.ts`, `packages/daemon/src/check.ts`, `packages/cli/src/commands/check.ts`, `packages/cli/src/commands/status.ts`, `packages/cli/src/render.ts`, `docs/architecture.md`, `plan_docs/log.md`
+      **What:** the pipeline enforcement of the rule that an analyzer that cannot run returns `infra-failure`, an infra failure is never shown as a conflict, and an analyzer that cannot run must never report clean. Handle Docker down (`SANDBOX_UNAVAILABLE`), missing container image, unsupported toolchain (`TOOLCHAIN_UNSUPPORTED`), timeout, and dependencies unavailable (clean merge with null slot for an analyzer needing one).
+
+  Today the rule is honoured where it was written (textual analyzer, typecheck registry outcomes, baseline differ unavailable), but the pipeline around analyzers does not enforce it. Make it a property of the pipeline, not a convention each analyzer has to remember.
+
+  **Done when:**
+  - _Named failures are `infra-failure`, with a remedy, and never a Finding:_
+    Docker down/unreachable (`SANDBOX_UNAVAILABLE`), sandbox image missing (`SANDBOX_UNAVAILABLE`), toolchain unknown (`TOOLCHAIN_UNSUPPORTED`), and dependencies unavailable (a clean merge whose `slot` is null because its dependency files differ from the installed tree, for an analyzer requiring a slot).
+    Each has a test driving it through `runPipeline`, asserting no Finding is written, no open Finding is resolved, and the run is recorded `failed` with component and redacted diagnostic.
+  - _A thrown infrastructure error is an infra failure:_
+    An analyzer that throws an `InterlockError` with `infra: true` from `analyze` is recorded as `infra-failure` for that analyzer, identical to one that returned it. A throw that is not infrastructure (a bug) still fails the run loudly and is never turned into `infra-failure` or `clean`.
+  - _A timeout never reads as clean:_
+    A `timeout` verdict is neither cached nor treated as having judged the content. The pair is not marked analysed in `analysedAt` for that content, ensuring it is retried rather than left looking finished, and nothing a user sees calls it clean.
+  - _What the user sees:_
+    `interlock check A B` and `interlock status` report a pair whose last run could not judge it as "could not check" with the reason and remedy — never as clean, never as a conflict.
+  - _Retries:_
+    An infra failure backs off and retries via `land`; when the failure clears (e.g. Docker becomes available), the retry produces a real verdict without any branch moving.
+  - _Slot contract enforced by pipeline:_
+    Analyzers declare whether they need a slot (`needsSlot`). A test analyzer returning `clean` with a null slot on a clean merge for a kind that needs one is intercepted by the pipeline as `infra-failure`, rather than trusted.
+  - _Finding preservation:_
+    An open Finding from an earlier run followed by an infra failure stays open, neither resolved nor duplicated.
+
+  **Edge cases and the tests they need:**
+  - Docker down simulated via injected runner or unreachable host, never stopping developer Docker.
+  - Container image missing reported as `SANDBOX_UNAVAILABLE`.
+  - Unknown toolchain reported as `TOOLCHAIN_UNSUPPORTED`.
+  - Clean merge with null slot when analyzer has `needsSlot: true`.
+  - Analyzer throwing `InterlockError` with `infra: true` vs unexpected error.
+  - Timeout outcome does not populate `analysedAt`, allowing re-run.
+  - Existing open findings preserved across failure and retry.
+  - Cleared failure produces real verdict on retry without branch movement.
+
+  **Failure modes:** an unrun check reporting clean (silent false negative); an infra failure recorded as a Finding (false positive); a hung container leaving the pipeline wedged; a timeout cached as a completed verdict.
+
+  **Constraints:**
+  - When unsure, say nothing — and nothing is not clean.
+  - Environmental failures are never Findings (CLAUDE.md).
+  - Models are wire formats: no unmigrated schema additions.
+  - Redaction: diagnostics carry paths and tool output, redacted before storage or display.
+  - Hard rule 5: no test weakened to make room.
 
 ## Deferred — measure before building
 
