@@ -4,6 +4,15 @@ Short entries: done, decided, blocked. Newest first.
 
 ---
 
+## 2026-12-09 — attribution engine, from the second review of #98
+
+- **Taken over to finish.** The branch is #98's commits as they stood, merged with `dev` — conflicts only in `analyzers/index.ts`, both exports kept, and this log — and the review's three points on top. The two typecheck analyzer tasks this branch and `dev` each added are folded into one, keeping both's Done when.
+- **Fixed — a dropped import was called a rename.** A branch removing an unused named import while the other starts using it read as `rename-vs-callsite` at confidence 1, the import left in the statement taken for the new name. A named import is a binding its statement holds, so its dropping is a removal under the generic rule, trail `deleted`.
+- **Decided — a member names no branch** (`member-type-unknown`, asked after a missing ChangeSet and before the declaration). The member was found as the one of its name in what either branch changed, which blamed whichever member a branch happened to rename when the break was a retyped variable. Which declaration `x.member` reads is the type checker's to know; until attribution asks it, a member, a method's signature called through its object included, is unattributed. Four tests that asserted the old attribution now assert this, and the member search and its bound went with it.
+- **Fixed — the mirrored eval cases are held equal to `eval/fixtures/semantic.ts`,** as the ticked Done when said and the log said had been dropped. The file is read as text and its export evaluated in a sandbox — it imports types alone — so nothing under `packages/` imports from `eval/`, which is all `eval`'s rule forbids. A changed span in the copy fails it.
+- **Mutation: 5 mutations over the two new decisions, 5 caught.**
+- **Checked — `pnpm verify:static` and `test:untouched` pass; the full suite with coverage, Docker 29.9 running, as a non-root user on Node 26.4.0:** 2,235 pass and no floor is missed; the two failures are the git 2.43 stale-snapshot cases in `speculative-merge.test.ts`, untouched here.
+
 ## 2026-11-24 — infra failure handling
 
 - **Task rewritten before starting.** "Infra failure handling" expanded in M3 to M1's depth from issue #113: slot requirements on analyzers, error boundary for thrown infra errors, timeout retry semantics without `analysedAt`, and user-visible status reporting.
