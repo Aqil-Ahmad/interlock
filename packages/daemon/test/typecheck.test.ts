@@ -203,6 +203,39 @@ describe('openTypecheck', () => {
     await typecheck.close();
   });
 
+  it('hands a rejected slot run back to its caller, and does not hold a rebuilt clone on it', async () => {
+    const typecheck = open();
+    const mergeBaseSha = git('rev-parse', 'main');
+    const [x, y] = ['x', 'y'].map(branch) as [string, string];
+    const dependencyTreeOid = git('rev-parse', 'main^{tree}');
+    const request = async (on: ShadowRepo) => ({
+      key: makePairKey(ulid<BranchRefId>(), ulid<BranchRefId>()),
+      commitA: x,
+      commitB: y,
+      merged: await speculativeMerge(
+        { shadow: on, commitA: x, commitB: y, mergeBaseSha },
+        { runner },
+      ),
+      dependencyTreeOid,
+    });
+
+    const failure = new Error('the analyzer threw');
+    await expect(
+      typecheck.pool(repo, shadow).withSlot(await request(shadow), () => Promise.reject(failure)),
+    ).rejects.toBe(failure);
+
+    rmSync(shadow.rootPath, { recursive: true, force: true });
+    const rebuilt = await ensureShadow(
+      { kind: 'user', rootPath: root, gitDir: join(root, '.git') },
+      { runner, dataDir, repoId: repo.id },
+    );
+    const outcome = await typecheck
+      .pool(repo, rebuilt)
+      .withSlot(await request(rebuilt), () => Promise.resolve('ran'));
+    expect(outcome.kind === 'ran' && outcome.value).toBe('ran');
+    await typecheck.close();
+  });
+
   it('closes the registry, and with it every service', async () => {
     const typecheck = open();
     await typecheck.close();
