@@ -1,8 +1,16 @@
-import type { Finding, ProcessOutputEvidence, SymbolTrailEvidence } from '@interlock/shared';
+import { silentLogger, ulid } from '@interlock/shared';
+import type {
+  BranchRefId,
+  Finding,
+  ProcessOutputEvidence,
+  SpeculativeRunId,
+  SymbolTrailEvidence,
+} from '@interlock/shared';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import type { Analyzer } from '../src/analyzers/analyzer.js';
+import type { Analyzer, AnalyzerContext } from '../src/analyzers/analyzer.js';
 import { ATTRIBUTION_RULES, UNATTRIBUTED_CONFIDENCE } from '../src/analyzers/attribution.js';
 import { createBaselineDiffer } from '../src/analyzers/baseline.js';
+import type { BaselineDiffer } from '../src/analyzers/baseline.js';
 import {
   TSCONFIG_RULE,
   createTypecheckAnalyzer,
@@ -258,5 +266,101 @@ describe('the typecheck analyzer', () => {
     expect(typecheckFindingKey(once!)).not.toBeNull();
     expect(typecheckFindingKey(again!)).toBe(typecheckFindingKey(once!));
     expect(again!.id).not.toBe(once!.id);
+  });
+});
+
+describe('the typecheck analyzer, with a differ stood in', () => {
+  // What the analyzer does with each answer the differ can give, where a real
+  // tree would have to be built to make the differ give it.
+  const answering = (
+    compared: Awaited<ReturnType<BaselineDiffer['compare']>>,
+    before?: () => void,
+  ): BaselineDiffer => ({
+    compare: () => {
+      before?.();
+      return Promise.resolve(compared);
+    },
+    cached: 0,
+  });
+  const context = (signal: AbortSignal): AnalyzerContext =>
+    ({
+      runId: ulid<SpeculativeRunId>(),
+      branchA: ulid<BranchRefId>(),
+      branchB: ulid<BranchRefId>(),
+      changeSetA: null,
+      changeSetB: null,
+      mergeRequest: {
+        shadow: { kind: 'shadow', rootPath: '/nowhere', generation: 0 },
+        commitA: 'a'.repeat(40),
+        commitB: 'b'.repeat(40),
+        mergeBaseSha: 'c'.repeat(40),
+      },
+      merged: { clean: true, treeOid: 'd'.repeat(40), conflictedPaths: [] },
+      slot: { path: '/nowhere/slot', treeOid: 'd'.repeat(40), commitSha: 'e'.repeat(40) },
+      dependencies: { root: '/nowhere', treeOid: 'f'.repeat(40) },
+      runner: createGitRunner(),
+      logger: silentLogger,
+      signal,
+    }) as unknown as AnalyzerContext;
+
+  it('reports no configuration warning: a warning stops nothing', async () => {
+    const warned = createTypecheckAnalyzer({
+      differ: answering({
+        kind: 'compared',
+        induced: {
+          files: [],
+          config: [
+            {
+              code: 5101,
+              category: 'warning',
+              message: 'Option is deprecated',
+              file: 'tsconfig.json',
+              start: 0,
+              length: 1,
+            },
+          ],
+        },
+        checked: [],
+        durationsMs: {},
+      }),
+    });
+    expect(await warned.analyze(context(new AbortController().signal))).toEqual({
+      verdict: 'clean',
+      findings: [],
+    });
+  });
+
+  it('judges nothing when the run is superseded between the check and attribution', async () => {
+    const controller = new AbortController();
+    const superseded = createTypecheckAnalyzer({
+      differ: answering(
+        {
+          kind: 'compared',
+          induced: {
+            files: [
+              {
+                code: 2305,
+                category: 'error',
+                message: "Module has no exported member 'processRefund'.",
+                file: 'src/support.ts',
+                start: 9,
+                length: 13,
+                line: 1,
+                column: 10,
+              },
+            ],
+            config: [],
+          },
+          checked: [],
+          durationsMs: {},
+        },
+        // Superseded while the differ answered: attribution, next, sees it.
+        () => controller.abort(),
+      ),
+    });
+    expect(await superseded.analyze(context(controller.signal))).toEqual({
+      verdict: 'skipped',
+      findings: [],
+    });
   });
 });
