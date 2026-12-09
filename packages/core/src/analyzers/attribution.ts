@@ -528,7 +528,11 @@ export function declarationsOf(t: Compiler, file: ts.SourceFile): Declarations {
       const name = nameOf(member);
       if (name === null) continue;
       const key = `${String(member.kind)}:${name.text}`;
-      byName.set(key, [...(byName.get(key) ?? []), member]);
+      // Appended in place: an interface of thousands of signatures for one
+      // name would cost a copy of its group per signature otherwise.
+      const group = byName.get(key);
+      if (group === undefined) byName.set(key, [member]);
+      else group.push(member);
     }
     for (const group of byName.values()) {
       add(group, nameOf(group[0]!)!, container, exported(group[0]!));
@@ -757,12 +761,42 @@ function nodeCovering(t: Compiler, file: ts.SourceFile, start: number, end: numb
   }
 }
 
-/** The top-level import binding `local`: its specifier, and the name it imports — null for a namespace. */
+/**
+ * Whether anything in the file but an import binds `local`: a parameter, a
+ * variable, a function or a class of that name. Answered for the whole file
+ * rather than the reference's scopes, which would need the binder: a name a
+ * file both imports and declares is rare, and naming no branch for one is the
+ * cheaper mistake than blaming the import's module for a parameter's call.
+ */
+function boundLocally(t: Compiler, file: ts.SourceFile, local: string): boolean {
+  return walk(t, file).some((node) => {
+    if (
+      !t.isParameter(node) &&
+      !t.isVariableDeclaration(node) &&
+      !t.isBindingElement(node) &&
+      !t.isFunctionDeclaration(node) &&
+      !t.isFunctionExpression(node) &&
+      !t.isClassDeclaration(node) &&
+      !t.isClassExpression(node)
+    ) {
+      return false;
+    }
+    const name = node.name;
+    return name !== undefined && t.isIdentifier(name) && name.text === local;
+  });
+}
+
+/**
+ * The top-level import binding `local`: its specifier, and the name it imports
+ * — null for a namespace. None when something else in the file binds the same
+ * name, since the reference may be to that instead.
+ */
 function importBinding(
   t: Compiler,
   file: ts.SourceFile,
   local: string,
 ): { readonly specifier: string; readonly imported: string | null } | null {
+  if (boundLocally(t, file, local)) return null;
   for (const statement of file.statements) {
     if (!t.isImportDeclaration(statement) || !t.isStringLiteral(statement.moduleSpecifier)) {
       continue;
@@ -1055,6 +1089,16 @@ function emptySpan(branch: BranchRefId, path: string, at: number): SpanEvidence 
   return { type: 'span', branchRefId: branch, path, startLine: at, endLine: at - 1, excerpt: '' };
 }
 
+/**
+ * Whether a ChangeSet was made for the commit that was merged, where that can
+ * be told: one of a committed branch names its head, which must be the commit.
+ * One of a snapshot names the branch's head and not the snapshot commit, so
+ * only the blob checks beside each use of it can catch a stale one.
+ */
+function describesCommit(side: SideOf): boolean {
+  return side.changeSet.snapshotId !== null || side.changeSet.headSha === side.commit;
+}
+
 class Attributor {
   readonly #t: Compiler;
   readonly #sources: Sources;
@@ -1262,6 +1306,9 @@ class Attributor {
       file.getLineAndCharacterOfPosition(position).line + 1;
     let start = line;
     let end = line;
+    // Both from one token, or the diagnostic's line alone: a column taken from
+    // the callee beside a line taken from an extra argument points nowhere.
+    let at = line;
     let column: number | null = null;
     const uses: number[] = [];
 
@@ -1282,7 +1329,9 @@ class Attributor {
         narrowest = to - from;
         start = from;
         end = to;
-        column = file.getLineAndCharacterOfPosition(name.getStart(file)).character + 1;
+        const token = file.getLineAndCharacterOfPosition(name.getStart(file));
+        at = token.line + 1;
+        column = token.character + 1;
       }
     } else if (reference.shape === 'import' && reference.binding !== null) {
       const binding = reference.binding;
@@ -1311,7 +1360,7 @@ class Attributor {
         branchRefId: branch,
         symbol: reference.name,
         action: 'referenced',
-        location: { path: source.path, line, column },
+        location: { path: source.path, line: at, column },
       },
     };
   }
@@ -1404,6 +1453,7 @@ class Attributor {
     { readonly file: FileChange | undefined; readonly headPath: string | null } | 'stale'
   > {
     const { changeSet, commit } = side;
+    if (!describesCommit(side)) return 'stale';
     const file = changeSet.files.find(
       (change) => change.kind !== 'added' && (change.previousPath ?? change.path) === path,
     );
@@ -1430,6 +1480,7 @@ class Attributor {
   /** The ChangeSet's record of the file at `path` on its side, checked as above. */
   async #changeAtNewPath(side: SideOf, path: string): Promise<FileChange | undefined | 'stale'> {
     const { changeSet, commit } = side;
+    if (!describesCommit(side)) return 'stale';
     const file = changeSet.files.find(
       (change) => change.kind !== 'deleted' && change.path === path,
     );
@@ -1561,10 +1612,13 @@ class Attributor {
     exclude: string | null,
   ): Promise<{ readonly source: Source; readonly declared: Declared } | null> {
     const t = this.#t;
-    const paths = side.changeSet.files
-      .filter((change) => change.kind !== 'deleted' && change.path !== exclude)
-      .map((change) => change.path)
-      .filter((path) => scriptKindOf(t, path) !== null);
+    const changes = side.changeSet.files.filter(
+      (change) =>
+        change.kind !== 'deleted' &&
+        change.path !== exclude &&
+        scriptKindOf(t, change.path) !== null,
+    );
+    const paths = changes.map((change) => change.path);
     if (paths.length > MAX_SCANNED_FILES) {
       this.#log.debug('too many changed files to look for a move in', {
         files: paths.length,
@@ -1573,9 +1627,18 @@ class Attributor {
       return null;
     }
     const found: { readonly source: Source; readonly declared: Declared }[] = [];
-    for (const path of paths) {
-      const source = await this.#sources.read(side.commit, path);
+    for (const change of changes) {
+      const source = await this.#sources.read(side.commit, change.path);
       if (typeof source === 'string') continue;
+      // A file that exported the name before is not where it moved to: its
+      // own export was there all along, and the change was a removal.
+      const before = await this.#sources.read(
+        this.#request.merge.mergeBaseSha,
+        change.previousPath ?? change.path,
+      );
+      if (typeof before !== 'string' && exportsNamed(before.declarations, name).length > 0) {
+        continue;
+      }
       for (const declared of exportsNamed(source.declarations, name)) {
         if (
           declared.kind !== t.SyntaxKind.ExportSpecifier &&

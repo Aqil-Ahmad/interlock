@@ -514,6 +514,86 @@ describe('references', () => {
     expect(spans(finding, pair.branchB)).toEqual([
       { path: 'src/invoice.ts', startLine: 4, endLine: 7 },
     ]);
+    // Line and column from the callee alike, not the callee's column on the
+    // extra argument's line.
+    expect(trail(finding).at(-1)!.location).toEqual({
+      path: 'src/invoice.ts',
+      line: 4,
+      column: 10,
+    });
+  });
+
+  it('names no branch for a call to a parameter that shadows an import of the same name', async () => {
+    const lib = (arity: string): string =>
+      lines(
+        `export function apply(${arity}): number {`,
+        '  return 1;',
+        '}',
+        '',
+        `export type Callback = (${arity}) => number;`,
+      );
+    const pair = await checkedPair(
+      { ...PROJECT, 'src/lib.ts': lib('a: number') },
+      committed(write('src/lib.ts', lib('a: number, b: number'))),
+      committed(
+        write(
+          'src/run.ts',
+          lines(
+            'import { apply, type Callback } from "./lib";',
+            '',
+            'export const unused = apply;',
+            'export function run(apply: Callback): number {',
+            '  return apply(1);',
+            '}',
+          ),
+        ),
+      ),
+    );
+    expect(pair.diagnostics.map((each) => each.code)).toEqual([2554]);
+    // The call is to the parameter, whose type A changed too; blaming the
+    // imported function would be a guess that happens to name the right branch.
+    expect(only((await pair.attribute()).findings).attribution.originBranch).toBeNull();
+  });
+
+  it("when a committed branch's ChangeSet names another head than the one merged", async () => {
+    const pair = await checkedPair(
+      rename.base,
+      rename.a,
+      committed(write('src/support.ts', SUPPORT)),
+    );
+    expect(only((await pair.attribute()).findings).attribution.originBranch).toBe(pair.branchA);
+    const forged = { ...pair.changeSetB, headSha: 'f'.repeat(40) };
+    expectUnattributed(
+      only((await pair.attribute({ changeSetB: forged })).findings),
+      'stale-change-set',
+    );
+  });
+
+  it('names a removal, not a move, when the file the export would have moved to had its own all along', async () => {
+    const strings = lines('export function slugify(text: string): string {', '  return text;', '}');
+    const utils = lines(
+      'export function slugify(text: string): string {',
+      '  return text.toLowerCase();',
+      '}',
+      '',
+      'export const keep = 1;',
+    );
+    const pair = await checkedPair(
+      { ...PROJECT, 'src/utils.ts': utils, 'src/strings.ts': strings },
+      committed(
+        write('src/utils.ts', 'export const keep = 1;\n'),
+        write('src/strings.ts', `// Strings.\n${strings}`),
+      ),
+      committed(
+        write(
+          'src/tag.ts',
+          lines('import { slugify } from "./utils";', '', 'export const tag = slugify("x");'),
+        ),
+      ),
+    );
+    const finding = only((await pair.attribute()).findings);
+    expect(finding.rule).toBe(ATTRIBUTION_RULES.generic);
+    expect(finding.attribution.originBranch).toBe(pair.branchA);
   });
 
   it('names a removal, not a rename, when two declarations took its place', async () => {
