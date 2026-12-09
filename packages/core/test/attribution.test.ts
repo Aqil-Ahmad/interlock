@@ -393,7 +393,7 @@ describe('references', () => {
     ]);
   });
 
-  it('finds a renamed method as the one member of that name either branch changed', async () => {
+  it("leaves a renamed method unattributed: the type the object has is the type checker's to know", async () => {
     const ledger = lines(
       'export class Ledger {',
       '  processRefund(orderId: string): string {',
@@ -418,14 +418,38 @@ describe('references', () => {
       ),
     );
     const finding = only((await pair.attribute()).findings);
-    expect(finding.rule).toBe(ATTRIBUTION_RULES.rename);
-    expect(finding.attribution.originBranch).toBe(pair.branchA);
-    expect(spans(finding, pair.branchA)).toEqual([
-      { path: 'src/ledger.ts', startLine: 2, endLine: 2 },
-    ]);
+    expectUnattributed(finding, 'member-type-unknown');
+    // The reference is still placed, which is evidence however the rest went.
     expect(spans(finding, pair.branchB)).toEqual([
       { path: 'src/support.ts', startLine: 4, endLine: 4 },
     ]);
+  });
+
+  it('names a dropped import removed, never renamed to the import beside it', async () => {
+    // An agent removing an unused import is the common case: the binding is
+    // gone, and the one left in its statement is not its new name.
+    const lib = lines(
+      'export function foo(): number {',
+      '  return 1;',
+      '}',
+      '',
+      'export function bar(): number {',
+      '  return 2;',
+      '}',
+    );
+    const app = (imports: string, ...rest: string[]): string =>
+      lines(`import { ${imports} } from "./lib";`, '', 'export const x = bar();', ...rest);
+    const pair = await checkedPair(
+      { ...PROJECT, 'src/lib.ts': lib, 'src/app.ts': app('foo, bar') },
+      committed(write('src/app.ts', app('bar'))),
+      committed(write('src/app.ts', app('foo, bar', 'export const y = foo();'))),
+    );
+    expect(pair.diagnostics.map((each) => each.code)).toEqual([2304]);
+    const finding = only((await pair.attribute()).findings);
+    expect(finding.rule).toBe(ATTRIBUTION_RULES.generic);
+    expect(finding.attribution.originBranch).toBe(pair.branchA);
+    expect(trail(finding).map(({ action }) => action)).toEqual(['deleted', 'referenced']);
+    expect(trail(finding).map(({ action }) => action)).not.toContain('renamed');
   });
 
   it('names a removal under the generic rule, with an empty span where it was', async () => {
@@ -866,43 +890,42 @@ describe('when it cannot tell, it names no branch', () => {
       ),
     );
     expect(pair.diagnostics).toHaveLength(1);
-    // Which class `ledger` is needs a program; two candidates is a guess.
-    expectUnattributed(only((await pair.attribute()).findings), 'declaration-not-found');
+    expectUnattributed(only((await pair.attribute()).findings), 'member-type-unknown');
   });
 
-  it('when the member search would read more changed files than its bound', async () => {
-    const ledger = lines(
-      'export class Ledger {',
-      '  processRefund(orderId: string): string {',
-      '    return orderId;',
-      '  }',
-      '}',
-    );
-    const extras = Object.fromEntries(
-      Array.from({ length: MAX_SCANNED_FILES }, (_, index) => [
-        `src/extra-${String(index)}.ts`,
-        `export const extra${String(index)} = ${String(index)};\n`,
-      ]),
-    );
+  it('when a retyped object loses a member, never blaming a member of that name another class lost', async () => {
+    // A retypes `bar` to a class without `x`, and separately renames `Qux.x`;
+    // B reads `bar.x`. Matched by name, the rename would be blamed for a break
+    // the retyping caused.
+    const foo = lines('export class Foo {', '  x = 1;', '}');
+    const types = (member: string): string =>
+      lines(
+        'export class Baz {',
+        '  z = 1;',
+        '}',
+        '',
+        'export class Qux {',
+        `  ${member} = 2;`,
+        '}',
+      );
+    const app = (declared: string): string =>
+      lines(
+        'import { Foo } from "./foo";',
+        'import { Baz } from "./types";',
+        '',
+        `export const bar: ${declared} = new ${declared}();`,
+        'export const baz = new Baz();',
+        'export const f = Foo;',
+      );
     const pair = await checkedPair(
-      { ...PROJECT, ...extras, 'src/ledger.ts': ledger },
+      { ...PROJECT, 'src/foo.ts': foo, 'src/types.ts': types('x'), 'src/app.ts': app('Foo') },
+      committed(write('src/app.ts', app('Baz')), write('src/types.ts', types('y'))),
       committed(
-        write('src/ledger.ts', ledger.replace('processRefund', 'refundPayment')),
-        ...Object.keys(extras).map((path) => write(path, `${extras[path]!}// touched\n`)),
-      ),
-      committed(
-        write(
-          'src/support.ts',
-          lines(
-            'import { Ledger } from "./ledger";',
-            '',
-            'export const escalate = (ledger: Ledger, id: string): string =>',
-            '  ledger.processRefund(id);',
-          ),
-        ),
+        write('src/use.ts', lines('import { bar } from "./app";', '', 'export const v = bar.x;')),
       ),
     );
-    expectUnattributed(only((await pair.attribute()).findings), 'declaration-not-found');
+    expect(pair.diagnostics.map((each) => each.code)).toEqual([2339]);
+    expectUnattributed(only((await pair.attribute()).findings), 'member-type-unknown');
   });
 
   it('when a call names something whose parameters only a program could read', async () => {
@@ -1241,7 +1264,7 @@ describe('more of what a branch can hold', () => {
     ]);
   });
 
-  it("attributes a method's changed signature from a call through its object", async () => {
+  it("leaves a method's changed signature unattributed when called through its object", async () => {
     const pair = await checkedPair(
       { ...PROJECT, 'src/ledger.ts': ledger, 'src/huge.ts': huge },
       committed(
@@ -1251,7 +1274,6 @@ describe('more of what a branch can hold', () => {
             .replace('charge(cents: number)', 'charge(cents: number, currency: string)')
             .replace('String(cents)', '`${currency}${String(cents)}`'),
         ),
-        // An unreadable file among those either branch changed is passed over.
         write('src/huge.ts', `${huge}// touched\n`),
       ),
       committed(
@@ -1268,11 +1290,7 @@ describe('more of what a branch can hold', () => {
     );
     expect(pair.diagnostics.map((each) => each.code)).toEqual([2554]);
     const finding = only((await pair.attribute()).findings);
-    expect(finding.rule).toBe(ATTRIBUTION_RULES.signature);
-    expect(finding.attribution.originBranch).toBe(pair.branchA);
-    expect(spans(finding, pair.branchA)).toEqual([
-      { path: 'src/ledger.ts', startLine: 6, endLine: 6 },
-    ]);
+    expectUnattributed(finding, 'member-type-unknown');
     expect(spans(finding, pair.branchB)).toEqual([
       { path: 'src/support.ts', startLine: 4, endLine: 4 },
     ]);

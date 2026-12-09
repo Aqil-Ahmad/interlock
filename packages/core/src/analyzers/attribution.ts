@@ -90,7 +90,7 @@ export const MAX_TOOL_OUTPUT_CHARS = 2000;
 
 /**
  * At most this many files of a branch's ChangeSet are read looking for where a
- * declaration moved to, or for a member a property names.
+ * declaration moved to.
  *
  * Each is a `cat-file` and a parse on the daemon's thread, and the repository
  * decides how many files a branch touches. Past the bound the search finds
@@ -117,6 +117,7 @@ export const UNATTRIBUTED_REASONS = [
   'unrecognised-code',
   'unreadable-location',
   'missing-change-set',
+  'member-type-unknown',
   'declaration-not-found',
   'stale-change-set',
   'reference-in-base',
@@ -141,6 +142,8 @@ export const UNATTRIBUTED_RATIONALES: Readonly<Record<UnattributedReason, string
   'unreadable-location':
     "The diagnostic's location in the merged tree does not hold the reference its code describes, or the file there could not be read.",
   'missing-change-set': 'A branch has no ChangeSet, so what it changed is not known.',
+  'member-type-unknown':
+    'The diagnostic names a member, and which type it belongs to is known only to the type checker, which attribution does not ask, so its declaration was not looked for.',
   'declaration-not-found':
     'The declaration the diagnostic names could not be found in the merge base: it comes from a package or a global, is not a function where one was called, or is one of several candidates.',
   'stale-change-set':
@@ -169,8 +172,9 @@ export type CodeFamily = 'name' | 'arity';
 
 /**
  * Where a name is looked for. `import`: a module's export, through a named or
- * namespace import. `property`: a member of a class or an interface. `local`: a
- * declaration at the top of the reference's own file.
+ * namespace import. `local`: a declaration at the top of the reference's own
+ * file. `property`: a member of whatever the object read from is — known only
+ * to the type checker, so not looked for.
  */
 export type ReferenceShape = 'import' | 'property' | 'local';
 
@@ -1113,7 +1117,13 @@ class Attributor {
       if (seen !== 'stale' && seen.half !== null) halves.push(seen.half);
     }
 
-    const found = await this.#declaration(reference, diagnostic.file, where.base, sides);
+    // A member's declaration depends on the type of what it is read from, and
+    // that type can change without either side touching the member: a branch
+    // that retypes a variable breaks every `x.member` read from it. Matched by
+    // name instead, it would blame whichever member of that name a branch
+    // happened to change.
+    if (reference.shape === 'property') return unattributed('member-type-unknown');
+    const found = await this.#declaration(reference, diagnostic.file, where.base);
     if (found === null) return unattributed('declaration-not-found');
     if (referencedA === 'stale' || referencedB === 'stale') return unattributed('stale-change-set');
     const touchedA = await this.#touches(sides.a, found);
@@ -1311,7 +1321,6 @@ class Attributor {
     reference: Reference,
     mergedPath: string,
     basePath: string | null,
-    sides: Record<Side, SideOf>,
   ): Promise<Found | null> {
     const t = this.#t;
     const base = this.#request.merge.mergeBaseSha;
@@ -1340,31 +1349,6 @@ class Attributor {
             declared.kind !== t.SyntaxKind.ExportSpecifier
           ) {
             candidates.push({ path: basePath, source, declared });
-          }
-        }
-        break;
-      }
-      case 'property': {
-        // Which type the object has needs a program. Without one, the member
-        // is found only when it is the one of that name in what either branch
-        // changed — where a member a merge broke has to be.
-        const paths = [
-          ...new Set(
-            [sides.a, sides.b].flatMap(({ changeSet }) =>
-              changeSet.files
-                .filter((change) => change.kind !== 'added')
-                .map((change) => change.previousPath ?? change.path),
-            ),
-          ),
-        ].filter((path) => scriptKindOf(t, path) !== null);
-        if (paths.length > MAX_SCANNED_FILES) return null;
-        for (const path of paths) {
-          const source = await this.#sources.read(base, path);
-          if (typeof source === 'string') continue;
-          for (const declared of source.declarations.all) {
-            if (declared.container !== null && declared.name === reference.name) {
-              candidates.push({ path, source, declared });
-            }
           }
         }
         break;
@@ -1540,8 +1524,12 @@ class Attributor {
       source.oid === found.source.oid
         ? { from: declared.start, to: declared.end }
         : mapRange(found.source.lines, source.lines, declared.start, declared.end);
+    // A named import is a binding the statement holds, not a declaration of
+    // its own: one dropped from a statement that keeps others leaves them in
+    // the region it left, and reading one as its new name would call an
+    // unused import's removal a rename.
     const renamed =
-      region === null
+      region === null || declared.kind === this.#t.SyntaxKind.ImportSpecifier
         ? []
         : source.declarations.all.filter(
             (other) =>
