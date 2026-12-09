@@ -290,7 +290,8 @@ function apply(where: string, operations: readonly Operation[]): void {
 //
 // `eval/fixtures/semantic.ts` is read-only, and nothing under `packages/`
 // imports from `eval/` (its own suite asserts it), so these are its typecheck
-// cases and their twins, copied verbatim. A change there is copied here by hand.
+// cases and their twins, copied verbatim. A change there is copied here by hand;
+// `attribution-mirror.test.ts` reads the original and fails until it is.
 
 export const PROJECT: Files = {
   'package.json': '{\n  "name": "fixture",\n  "private": true,\n  "type": "module"\n}\n',
