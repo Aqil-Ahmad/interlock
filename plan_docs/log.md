@@ -4,6 +4,12 @@ Short entries: done, decided, blocked. Newest first.
 
 ---
 
+## 2026-12-11 — M2 demo scripted, M3 demo blocked on #123
+
+- **Done — `02-textual-warning.md` and its script.** The scripted run raises the textual Finding 2–3 s after the second edit, three runs on Node 24.22.3 and git 2.43.0; `--live` sets up two real Claude Code sessions, which this run did not drive. `status` lists no Findings yet, so its budget count is where the raise shows. Status table: M1 and M2 wait on a teammate reproducing the demo, M3 is in progress.
+- **Checked — `verify:static` and `test:untouched` pass; the full suite as root on Node 24.22.3, no Docker:** 2,187 pass, 17 fail, all on permission tests root reads through, the git 2.43 stale-snapshot cases and one worktree-pool concurrency case, none touched here. Mutation: the script with B's edit made non-conflicting fails at 60 s with the daemon's log.
+- **Blocked — `03-semantic-typecheck.md`.** The typecheck analyzer is not in `dev`'s pipeline until #123 lands; the M3 demo is not written ahead of it.
+
 ## 2026-12-09 — attribution engine, from the second review of #98
 
 - **Taken over to finish.** The branch is #98's commits as they stood, merged with `dev` — conflicts only in `analyzers/index.ts`, both exports kept, and this log — and the review's three points on top. The two typecheck analyzer tasks this branch and `dev` each added are folded into one, keeping both's Done when.

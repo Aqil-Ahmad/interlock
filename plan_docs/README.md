@@ -33,17 +33,17 @@ and everything in it is public and true today.
 Update the row when a milestone's exit criteria pass — not when its last task
 is ticked. A milestone is done when it demos, not when the code compiles.
 
-| Milestone                                                                                   | State       |
-| ------------------------------------------------------------------------------------------- | ----------- |
-| [M0 — Foundation](milestones/m0-foundation.md)                                              | in progress |
-| [M1 — Watcher and git core](milestones/m1-watcher-and-git-core.md)                          | not started |
-| [M2 — Speculative merge and textual detection](milestones/m2-speculative-merge-textual.md)  | not started |
-| [M3 — Sandbox, typecheck and build](milestones/m3-sandbox-typecheck-build.md)               | not started |
-| [M4 — Overlap pre-filter and targeted tests](milestones/m4-prefilter-and-targeted-tests.md) | not started |
-| [M5 — MCP server and agent feedback](milestones/m5-mcp-agent-feedback.md)                   | not started |
-| [M6 — Dashboard and CLI](milestones/m6-dashboard-and-cli.md)                                | not started |
-| [M7 — Integration advisor](milestones/m7-integration-advisor.md)                            | not started |
-| [M8 — Evaluation and hardening](milestones/m8-evaluation-and-hardening.md)                  | not started |
+| Milestone                                                                                   | State                                     |
+| ------------------------------------------------------------------------------------------- | ----------------------------------------- |
+| [M0 — Foundation](milestones/m0-foundation.md)                                              | in progress                               |
+| [M1 — Watcher and git core](milestones/m1-watcher-and-git-core.md)                          | tasks done; exit demo pending             |
+| [M2 — Speculative merge and textual detection](milestones/m2-speculative-merge-textual.md)  | exit demo scripted; awaiting reproduction |
+| [M3 — Sandbox, typecheck and build](milestones/m3-sandbox-typecheck-build.md)               | in progress                               |
+| [M4 — Overlap pre-filter and targeted tests](milestones/m4-prefilter-and-targeted-tests.md) | not started                               |
+| [M5 — MCP server and agent feedback](milestones/m5-mcp-agent-feedback.md)                   | not started                               |
+| [M6 — Dashboard and CLI](milestones/m6-dashboard-and-cli.md)                                | not started                               |
+| [M7 — Integration advisor](milestones/m7-integration-advisor.md)                            | not started                               |
+| [M8 — Evaluation and hardening](milestones/m8-evaluation-and-hardening.md)                  | not started                               |
 
 Milestones run in order. Do not start one before the previous milestone's exit
 criteria pass. Documentation and evaluation work are the exception and run
