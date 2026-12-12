@@ -8,6 +8,8 @@ Short entries: done, decided, blocked. Newest first.
 
 - **Added `packages/core/src/analyzers/build.ts` (`createBuildAnalyzer`):** detects the repository's build command via `detectToolchain`, executes it in the Docker `SandboxRunner` against the pair's pool slot (`needsSlot: true`), filters out pre-existing failures via `checkBaseline` / `diffBuildOutputs`, and raises a `merge-breaks-build` Finding with redacted `ProcessOutputEvidence` (bounded to `MAX_TOOL_OUTPUT_CHARS`), parsed `SourceLocation`s, conservative branch attribution, and `buildFindingKey` / `buildFindingContent` helpers.
 - **Closed:** M3 "Build analyzer" task ticked.
+- **Reviewed and fixed before merge:** the Finding named an origin branch at confidence 1 from the file the output reported the failure in, which is usually the file that depends on the break, so it now names none and says whose files the output names; its spans carried the first line of the output as a source excerpt, so it has none; `checkBaseline` was optional, which made a repository already failing to build raise a Finding for every pair, so it is required; and `./src/a.ts` locations now match the change set's `src/a.ts`. Four tests asserted the old attribution and are corrected with it.
+- **Open — not run by the daemon yet.** Nothing builds the three baseline trees or supplies `checkBaseline`; `.interlock.json` is read when the analyzer is made, so one analyzer serves one repository's override; and its Finding is not in `findingKey`/`findingContent`, so it neither reconciles across runs nor can be dismissed. Each is the task that wires it.
 
 ## 2026-12-10 — M0 walkthroughs and the pair cost
 

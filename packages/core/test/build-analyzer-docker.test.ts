@@ -143,6 +143,7 @@ describe.skipIf(status.blocker !== null)('build analyzer with Docker sandbox', (
     const pool = createWorktreePool(shadow, { runner, dataDir, repoId });
 
     const passingAnalyzer = createBuildAnalyzer({
+      checkBaseline: () => Promise.resolve({ kind: 'passed' }),
       sandbox,
       repoConfig: { toolchain: { build: 'node a.js' } },
     });
@@ -175,6 +176,7 @@ describe.skipIf(status.blocker !== null)('build analyzer with Docker sandbox', (
     }
 
     const failingAnalyzer = createBuildAnalyzer({
+      checkBaseline: () => Promise.resolve({ kind: 'passed' }),
       sandbox,
       repoConfig: { toolchain: { build: 'node b.js' } },
     });
@@ -207,7 +209,7 @@ describe.skipIf(status.blocker !== null)('build analyzer with Docker sandbox', (
     const outcome = failSlot.value;
     expect(outcome.verdict).toBe('findings');
     expect(outcome.findings[0]?.rule).toBe(BUILD_RULE);
-    expect(outcome.findings[0]?.attribution.originBranch).toBe(BRANCH_B);
+    expect(outcome.findings[0]?.attribution.originBranch).toBeNull();
 
     const proc = outcome.findings[0]?.evidence.find(
       (e): e is ProcessOutputEvidence => e.type === 'process-output',

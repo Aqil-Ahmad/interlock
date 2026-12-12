@@ -9,7 +9,6 @@ import type {
   ProcessOutputEvidence,
   RepoConfigOverride,
   SourceLocation,
-  SpanEvidence,
 } from '@interlock/shared';
 import { shellCommand, TREE_TARGET } from '../sandbox/docker-args.js';
 import type { SandboxMount } from '../sandbox/docker-args.js';
@@ -34,8 +33,13 @@ const BUILD_TITLE = 'The merged tree fails to build';
 const BUILD_DESCRIPTION =
   'Each branch builds on its own, and the merge of the two does not. The build output names the failure.';
 
-const ATTRIBUTED_RATIONALE =
-  'The build failure points to files changed by one branch in the merge.';
+/**
+ * What the rationale says when the output names files. The file a failure is
+ * reported in is usually the one that depends on the change, not the one that
+ * made it, so which branches touched it is evidence and never a verdict on who
+ * caused the break.
+ */
+const LOCATED_RATIONALE = 'The build failed on the merged tree. The output names files changed by';
 
 const UNATTRIBUTED_RATIONALE =
   'The build failed on the merged tree, and the output does not isolate which branch caused the failure.';
@@ -75,11 +79,14 @@ export interface BuildAnalyzerOptions {
   /** Optional host cache root when writable cache mounts are supplied. */
   readonly cacheRoot?: string;
   /**
-   * Optional baseline checker for the merge base and each branch alone.
-   * When provided, failures already present on the base or either branch are
-   * filtered out so only merge-induced build failures produce Findings.
+   * Builds the merge base and each branch alone, so only what the merge
+   * introduced produces a Finding.
+   *
+   * Required, so no analyzer can be made without deciding: with no baseline a
+   * repository that already fails to build, or a build that cannot run in the
+   * sandbox at all, would raise a Finding for every pair it is merged in.
    */
-  readonly checkBaseline?: (request: BuildBaselineRequest) => Promise<BuildTreeOutcome>;
+  readonly checkBaseline: (request: BuildBaselineRequest) => Promise<BuildTreeOutcome>;
 }
 
 /**
@@ -154,29 +161,26 @@ export function createBuildAnalyzer(options: BuildAnalyzerOptions): Analyzer {
         return infraFailure(mergeOutcome.diagnostic);
       }
 
-      let inducedOutput = mergeOutcome.output;
-      if (checkBaseline !== undefined) {
-        const baselineResult = await filterWithBaseline(
-          inducedOutput,
-          {
-            mergeBaseSha: mergeRequest.mergeBaseSha,
-            commitA: mergeRequest.commitA,
-            commitB: mergeRequest.commitB,
-            argv,
-            signal,
-          },
-          checkBaseline,
-        );
-        if (baselineResult.kind === 'skipped') return { verdict: 'skipped', findings: [] };
-        if (baselineResult.kind === 'timeout') {
-          return { verdict: 'timeout', findings: [], diagnostic: baselineResult.diagnostic };
-        }
-        if (baselineResult.kind === 'infra-failure') {
-          return infraFailure(baselineResult.diagnostic);
-        }
-        if (baselineResult.kind === 'pre-existing') return CLEAN;
-        inducedOutput = baselineResult.output;
+      const baselineResult = await filterWithBaseline(
+        mergeOutcome.output,
+        {
+          mergeBaseSha: mergeRequest.mergeBaseSha,
+          commitA: mergeRequest.commitA,
+          commitB: mergeRequest.commitB,
+          argv,
+          signal,
+        },
+        checkBaseline,
+      );
+      if (baselineResult.kind === 'skipped') return { verdict: 'skipped', findings: [] };
+      if (baselineResult.kind === 'timeout') {
+        return { verdict: 'timeout', findings: [], diagnostic: baselineResult.diagnostic };
       }
+      if (baselineResult.kind === 'infra-failure') {
+        return infraFailure(baselineResult.diagnostic);
+      }
+      if (baselineResult.kind === 'pre-existing') return CLEAN;
+      const inducedOutput = baselineResult.output;
 
       const finding = buildFindingFromFailure({
         runId: context.runId,
@@ -358,7 +362,8 @@ export function parseBuildLocations(output: string): SourceLocation[] {
     /(?:^|[\s(])(?:\/work\/)?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?:\((\d+),(\d+)\)|:(\d+):(\d+))/gmu;
 
   for (const match of output.matchAll(pattern)) {
-    const rawPath = match[1];
+    // `./src/a.ts` is the path git and the change set know as `src/a.ts`.
+    const rawPath = match[1]?.replace(/^(?:\.\/)+/u, '');
     if (rawPath === undefined || rawPath.startsWith('/') || rawPath.includes('..')) continue;
     const lineStr = match[2] ?? match[4];
     const colStr = match[3] ?? match[5];
@@ -394,34 +399,15 @@ export function buildFindingFromFailure(params: {
 
   const touchedA = changedPathsOf(params.changeSetA);
   const touchedB = changedPathsOf(params.changeSetB);
+  const byA = locations.some((loc) => touchedA.has(loc.path));
+  const byB = locations.some((loc) => touchedB.has(loc.path));
 
-  let originBranch: BranchRefId | null = null;
-  let confidence = UNATTRIBUTED_CONFIDENCE;
+  // Never an origin: build output names where a failure surfaced, not which
+  // change made it fail, and a Finding names a branch only when it can show it.
   let rationale = UNATTRIBUTED_RATIONALE;
-  const spans: SpanEvidence[] = [];
-
-  if (locations.length > 0 && params.changeSetA !== null && params.changeSetB !== null) {
-    const hitA = locations.some((loc) => touchedA.has(loc.path));
-    const hitB = locations.some((loc) => touchedB.has(loc.path));
-
-    if (hitA && !hitB) {
-      originBranch = params.branchA;
-      confidence = 1;
-      rationale = ATTRIBUTED_RATIONALE;
-    } else if (hitB && !hitA) {
-      originBranch = params.branchB;
-      confidence = 1;
-      rationale = ATTRIBUTED_RATIONALE;
-    }
-
-    for (const loc of locations) {
-      if (touchedA.has(loc.path)) {
-        spans.push(spanFromLocation(params.branchA, loc, safeOutput));
-      }
-      if (touchedB.has(loc.path)) {
-        spans.push(spanFromLocation(params.branchB, loc, safeOutput));
-      }
-    }
+  if (byA || byB) {
+    const who = byA && byB ? 'both branches' : byA ? 'branch A' : 'branch B';
+    rationale = `${LOCATED_RATIONALE} ${who}; which change broke it is not told.`;
   }
 
   const processEvidence: ProcessOutputEvidence = {
@@ -432,7 +418,7 @@ export function buildFindingFromFailure(params: {
     locations,
   };
 
-  const evidence: Evidence[] = [processEvidence, ...spans];
+  const evidence: Evidence[] = [processEvidence];
 
   return {
     id: ulid<FindingId>(),
@@ -440,14 +426,14 @@ export function buildFindingFromFailure(params: {
     kind: 'build',
     rule: BUILD_RULE,
     severity: 'high',
-    confidence,
+    confidence: UNATTRIBUTED_CONFIDENCE,
     status: 'open',
     title: BUILD_TITLE,
     description: BUILD_DESCRIPTION,
     attribution: {
       branchA: params.branchA,
       branchB: params.branchB,
-      originBranch,
+      originBranch: null,
       rationale,
     },
     evidence,
@@ -482,22 +468,6 @@ function changedPathsOf(changeSet: ChangeSet | null): Set<string> {
     if (file.previousPath !== null) paths.add(file.previousPath);
   }
   return paths;
-}
-
-function spanFromLocation(
-  branchRefId: BranchRefId,
-  loc: SourceLocation,
-  output: string,
-): SpanEvidence {
-  const firstLine = output.split(/\r?\n/u)[0] ?? '';
-  return {
-    type: 'span',
-    branchRefId,
-    path: loc.path,
-    startLine: loc.line,
-    endLine: loc.line,
-    excerpt: firstLine.slice(0, 200),
-  };
 }
 
 function formatBuildOutput(stdout: string, stderr: string): string {

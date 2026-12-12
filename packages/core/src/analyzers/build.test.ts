@@ -9,7 +9,6 @@ import type {
   ChangeSetId,
   ProcessOutputEvidence,
   RepoId,
-  SpanEvidence,
   SpeculativeRunId,
 } from '@interlock/shared';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -37,6 +36,9 @@ import {
   parseBuildLocations,
 } from './build.js';
 import type { BuildBaselineRequest, BuildTreeOutcome } from './build.js';
+
+/** A baseline on which every tree builds, for a test that is not about the baseline. */
+const buildsClean = (): Promise<BuildTreeOutcome> => Promise.resolve({ kind: 'passed' });
 
 const BRANCH_A = '01ARZ3NDEKTSV4RRFFQ69G5FAA' as BranchRefId;
 const BRANCH_B = '01ARZ3NDEKTSV4RRFFQ69G5FAB' as BranchRefId;
@@ -214,6 +216,7 @@ afterEach(() => {
 describe('build analyzer', () => {
   it('declares its contract: build kind, slot required, applies only to clean merges', () => {
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() => okSandbox()),
     });
 
@@ -227,6 +230,7 @@ describe('build analyzer', () => {
 
   it('returns infra-failure when called without a pool slot', async () => {
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() => Promise.reject(new Error('sandbox must not be called'))),
     });
 
@@ -239,6 +243,7 @@ describe('build analyzer', () => {
   it('returns clean without invoking the sandbox when package.json has no build script', async () => {
     let called = false;
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() => {
         called = true;
         return okSandbox();
@@ -262,6 +267,7 @@ describe('build analyzer', () => {
   it('returns infra-failure for an unsupported toolchain without invoking the sandbox', async () => {
     let called = false;
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() => {
         called = true;
         return okSandbox();
@@ -285,6 +291,7 @@ describe('build analyzer', () => {
   it('runs the detected build command in the sandbox and returns clean on exit 0', async () => {
     let seenArgv: readonly string[] = [];
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox((argv) => {
         seenArgv = argv;
         return okSandbox({ stdout: 'built ok', durationMs: 10 });
@@ -299,6 +306,7 @@ describe('build analyzer', () => {
   it('uses shellCommand for .interlock.json build overrides', async () => {
     let seenArgv: readonly string[] = [];
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox((argv) => {
         seenArgv = argv;
         return okSandbox({ durationMs: 5 });
@@ -315,6 +323,7 @@ describe('build analyzer', () => {
 
   it('raises a redacted Finding with ProcessOutputEvidence when the build fails', async () => {
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         okSandbox({
           exitCode: 2,
@@ -333,8 +342,11 @@ describe('build analyzer', () => {
     expect(finding?.kind).toBe('build');
     expect(finding?.rule).toBe(BUILD_RULE);
     expect(finding?.severity).toBe('high');
-    expect(finding?.attribution.originBranch).toBe(BRANCH_A);
-    expect(finding?.confidence).toBe(1);
+    // The file the failure surfaced in is branch A's, which says where it
+    // showed up and not which change broke it.
+    expect(finding?.attribution.originBranch).toBeNull();
+    expect(finding?.confidence).toBe(UNATTRIBUTED_CONFIDENCE);
+    expect(finding?.attribution.rationale).toContain('branch A');
     expect(finding?.title).not.toContain('src/a.ts');
     expect(finding?.description).not.toContain('src/a.ts');
 
@@ -347,20 +359,14 @@ describe('build analyzer', () => {
     expect(proc?.output).not.toContain('ghp_1234567890abcdefghijklmnopqrstuvwxyz');
     expect(proc?.output).toContain('src/a.ts(12,5)');
     expect(proc?.locations).toEqual([{ path: 'src/a.ts', line: 12, column: 5 }]);
-
-    const span = finding?.evidence.find((e): e is SpanEvidence => e.type === 'span');
-    expect(span).toMatchObject({
-      type: 'span',
-      branchRefId: BRANCH_A,
-      path: 'src/a.ts',
-      startLine: 12,
-      endLine: 12,
-    });
+    // A span's excerpt is source text; the build output is not, so there is none.
+    expect(finding?.evidence.some((e) => e.type === 'span')).toBe(false);
   });
 
   it('bounds oversized build output to MAX_TOOL_OUTPUT_CHARS', async () => {
     const huge = 'error line\n'.repeat(500);
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         okSandbox({
           exitCode: 1,
@@ -380,8 +386,9 @@ describe('build analyzer', () => {
     expect(proc?.output).toContain('[truncated]');
   });
 
-  it('keeps originBranch null and confidence 0.5 when both or neither branch touched the failing file', async () => {
+  it('names no origin whoever touched the failing file, and says whose files the output names', async () => {
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         okSandbox({
           exitCode: 1,
@@ -399,8 +406,20 @@ describe('build analyzer', () => {
     );
     expect(bothTouched.findings[0]?.attribution.originBranch).toBeNull();
     expect(bothTouched.findings[0]?.confidence).toBe(UNATTRIBUTED_CONFIDENCE);
+    expect(bothTouched.findings[0]?.attribution.rationale).toContain('both branches');
+
+    const onlyB = await analyzer.analyze(
+      makeContext({
+        changeSetA: makeChangeSet(CS_A_ID, BRANCH_A, ['src/other.ts']),
+        changeSetB: makeChangeSet(CS_B_ID, BRANCH_B, ['src/shared.ts']),
+      }),
+    );
+    expect(onlyB.findings[0]?.attribution.originBranch).toBeNull();
+    expect(onlyB.findings[0]?.confidence).toBe(UNATTRIBUTED_CONFIDENCE);
+    expect(onlyB.findings[0]?.attribution.rationale).toContain('branch B');
 
     const noLocation = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         okSandbox({
           exitCode: 1,
@@ -475,11 +494,12 @@ describe('build analyzer', () => {
     );
     expect(proc?.output).not.toContain('pre-existing failure');
     expect(proc?.output).toContain('missing export introduced by merge');
-    expect(outcome.findings[0]?.attribution.originBranch).toBe(BRANCH_B);
+    expect(outcome.findings[0]?.attribution.originBranch).toBeNull();
   });
 
   it('maps sandbox infrastructure errors, timeouts, and cancellations accurately', async () => {
     const unavailable = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         Promise.reject(
           new InterlockError('SANDBOX_UNAVAILABLE', 'docker is not running', {
@@ -494,6 +514,7 @@ describe('build analyzer', () => {
     expect(uRes.diagnostic).toContain('Start Docker');
 
     const timedOut = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         Promise.reject(new InterlockError('SANDBOX_TIMEOUT', 'exceeded 60000ms', { infra: true })),
       ),
@@ -502,6 +523,7 @@ describe('build analyzer', () => {
     expect(tRes.verdict).toBe('timeout');
 
     const cancelled = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         Promise.reject(new InterlockError('REQUEST_CANCELLED', 'superseded')),
       ),
@@ -512,6 +534,7 @@ describe('build analyzer', () => {
 
   it('rethrows unexpected non-infra errors rather than hiding them as infra-failure', async () => {
     const buggy = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() => Promise.reject(new TypeError('unexpected bug'))),
     });
     await expect(buggy.analyze(makeContext({}))).rejects.toThrow('unexpected bug');
@@ -573,6 +596,7 @@ describe('build analyzer', () => {
 
     const pool = createWorktreePool(shadow, { runner, dataDir, repoId });
     const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
         okSandbox({
           exitCode: 1,
@@ -610,7 +634,7 @@ describe('build analyzer', () => {
     if (slotOutcome.kind !== 'ran') return;
     const outcome = slotOutcome.value;
     expect(outcome.verdict).toBe('findings');
-    expect(outcome.findings[0]?.attribution.originBranch).toBe(BRANCH_B);
+    expect(outcome.findings[0]?.attribution.originBranch).toBeNull();
     expect(git(repoDir, 'status', '--porcelain')).toBe('');
   });
 
@@ -627,10 +651,13 @@ describe('build analyzer', () => {
     );
     expect(diffBuildOutputs('src/a.ts:1:1 - err', ['src/a.ts:9:9 - err'])).toBeNull();
     expect(
-      parseBuildLocations('/work/src/a.ts(10,3): err\n../outside.ts:1:1\nsrc/b.ts:4:2 - err'),
+      parseBuildLocations(
+        '/work/src/a.ts(10,3): err\n../outside.ts:1:1\nsrc/b.ts:4:2 - err\n./src/c.ts:7:1 - err',
+      ),
     ).toEqual([
       { path: 'src/a.ts', line: 10, column: 3 },
       { path: 'src/b.ts', line: 4, column: 2 },
+      { path: 'src/c.ts', line: 7, column: 1 },
     ]);
   });
 });
