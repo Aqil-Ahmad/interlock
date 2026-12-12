@@ -4,6 +4,11 @@ Short entries: done, decided, blocked. Newest first.
 
 ---
 
+## 2026-12-12 — build analyzer
+
+- **Added `packages/core/src/analyzers/build.ts` (`createBuildAnalyzer`):** detects the repository's build command via `detectToolchain`, executes it in the Docker `SandboxRunner` against the pair's pool slot (`needsSlot: true`), filters out pre-existing failures via `checkBaseline` / `diffBuildOutputs`, and raises a `merge-breaks-build` Finding with redacted `ProcessOutputEvidence` (bounded to `MAX_TOOL_OUTPUT_CHARS`), parsed `SourceLocation`s, conservative branch attribution, and `buildFindingKey` / `buildFindingContent` helpers.
+- **Closed:** M3 "Build analyzer" task ticked.
+
 ## 2026-12-09 — attribution engine, from the second review of #98
 
 - **Taken over to finish.** The branch is #98's commits as they stood, merged with `dev` — conflicts only in `analyzers/index.ts`, both exports kept, and this log — and the review's three points on top. The two typecheck analyzer tasks this branch and `dev` each added are folded into one, keeping both's Done when.

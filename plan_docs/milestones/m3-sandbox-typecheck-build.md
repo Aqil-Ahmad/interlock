@@ -611,7 +611,7 @@ _which branch caused which half_ of each one.
   commits. Adding a floor edits `eval/` and needs a human's approval (hard
   rule 6) before it is made.
 
-- [ ] **Build analyzer**
+- [x] **Build analyzer**
       **Files:** `packages/core/src/analyzers/build.ts`
       **What:** the same three steps for the project's build command.
       **Done when:** a merge that typechecks but fails to build produces a Finding with the build output as evidence, redacted.

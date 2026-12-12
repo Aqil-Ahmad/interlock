@@ -11,6 +11,7 @@
 export * from './analyzer.js';
 export * from './attribution.js';
 export * from './baseline.js';
+export * from './build.js';
 export * from './textual.js';
 export * from './typecheck.js';
 
