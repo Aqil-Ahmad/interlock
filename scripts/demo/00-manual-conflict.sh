@@ -15,15 +15,28 @@ if [ $# -ne 1 ]; then
   exit 2
 fi
 
+# With CDPATH set, `cd` prints where it went, and that lands in the path.
+unset CDPATH
 here="$(cd "$(dirname "$0")" && pwd)"
 tsc="${TSC:-$here/../../node_modules/.bin/tsc}"
 if [ ! -x "$tsc" ]; then
   echo "no tsc at $tsc: run pnpm install, or set TSC" >&2
   exit 2
 fi
+# Run later from inside the fixture's worktrees, so a relative path would miss.
+case "$tsc" in
+  /*) ;;
+  *) tsc="$PWD/$tsc" ;;
+esac
 
 mkdir -p "$1"
-if [ -n "$(ls -A "$1")" ]; then
+# Checked apart from its output: a listing that fails prints nothing, which
+# would pass for an empty directory and let the fixture overwrite what is there.
+if ! listing="$(ls -A "$1")"; then
+  echo "$1 cannot be listed" >&2
+  exit 2
+fi
+if [ -n "$listing" ]; then
   echo "$1 is not empty" >&2
   exit 2
 fi
@@ -31,7 +44,13 @@ root="$(cd "$1" && pwd)"
 
 # A user's aliases, hooks, conflict style or default branch would change the
 # output; the walkthrough has to show what git does, not what one setup does.
-export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 LC_ALL=C
+# Inherited GIT_DIR or GIT_WORK_TREE would point every command below at
+# another repository, whatever `-C` says; none of the caller's git variables
+# belong here.
+for name in $(compgen -e); do
+  case "$name" in GIT_*) unset "$name" ;; esac
+done
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1 LC_ALL=C
 export GIT_AUTHOR_NAME=demo GIT_AUTHOR_EMAIL=demo@example.invalid
 export GIT_COMMITTER_NAME=demo GIT_COMMITTER_EMAIL=demo@example.invalid
 
@@ -45,6 +64,9 @@ step() { printf '\n$ %s\n' "$*"; }
 
 main="$root/demo"
 git init -q -b main "$main"
+# A user's attributes file is read whatever the global config says, and a
+# `merge=union` in it would merge both conflicts cleanly.
+git -C "$main" config core.attributesFile /dev/null
 
 cat > "$main/tsconfig.json" <<'JSON'
 {
