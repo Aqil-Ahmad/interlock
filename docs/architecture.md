@@ -98,7 +98,7 @@ Each repository's shadow clone is collected in the retention pass: its refresh a
 | Running merged code without trusting it                    | `core/src/sandbox`                  | read-only tree, tmpfs writes, limits read from Docker                     |
 | Knowing how a tree installs, typechecks and builds         | `core/src/sandbox/toolchain.ts`     | read from objects, never run; links refused                               |
 | Type-checking a slot without stalling or trusting it       | `core/src/analyzers/typecheck*`     | a warm service per slot in a worker, reads confined to the tree's listing |
-| Telling merge-induced errors from pre-existing ones        | `core/src/analyzers`                | baseline diff across base, both branches and the merge                    |
+| Telling merge-induced errors from pre-existing ones        | `core/src/analyzers`                | diff of base, both branches and merge; a build: both branches build alone |
 | Naming which branch broke which half                       | `core/src/analyzers/attribution.ts` | `notes.md` — both ChangeSets, each branch's own lines                     |
 | Not being ignored by agents                                | `mcp-server` + `core/src/advisor`   | ranking + rate limits                                                     |
 | Not being an attack surface                                | `shared/src/sanitize.ts`            | untrusted content wrapped as data                                         |
