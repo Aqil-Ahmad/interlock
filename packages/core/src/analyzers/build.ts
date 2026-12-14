@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { isInterlockError, redact, ulid } from '@interlock/shared';
+import { isInterlockError, redact, REDACTED, ulid } from '@interlock/shared';
 import type {
   BranchRefId,
   ChangeSet,
@@ -255,7 +255,7 @@ export async function runBuildInSandbox(
   return {
     kind: 'failed',
     exitCode: result.exitCode,
-    output: boundOutput(redact(combined)),
+    output: boundOutput(redactBuild(combined)),
     tool: request.tool,
   };
 }
@@ -322,7 +322,8 @@ export function parseBuildLocations(output: string): SourceLocation[] {
   const pattern =
     /(?:^|[\s(])(?:\/work\/)?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+)(?:\((\d+),(\d+)\)|:(\d+):(\d+))/gmu;
 
-  for (const match of output.matchAll(pattern)) {
+  // A colour code before a path takes the boundary the path needs to match.
+  for (const match of output.replace(ANSI_ESCAPE, '').matchAll(pattern)) {
     // `./src/a.ts` is the path git and the change set know as `src/a.ts`.
     const rawPath = match[1]?.replace(/^(?:\.\/)+/u, '');
     if (rawPath === undefined || rawPath.startsWith('/') || rawPath.includes('..')) continue;
@@ -355,7 +356,7 @@ export function buildFindingFromFailure(params: {
   readonly output: string;
   readonly now: string;
 }): Finding {
-  const safeOutput = boundOutput(redact(params.output));
+  const safeOutput = boundOutput(redactBuild(params.output));
   const locations = parseBuildLocations(safeOutput);
 
   const touchedA = changedPathsOf(params.changeSetA);
@@ -373,7 +374,7 @@ export function buildFindingFromFailure(params: {
 
   const processEvidence: ProcessOutputEvidence = {
     type: 'process-output',
-    tool: params.tool,
+    tool: toolLabel(params.tool),
     exitCode: params.exitCode,
     output: safeOutput,
     locations,
@@ -466,9 +467,35 @@ function boundOutput(text: string): string {
   return `${text.slice(0, head)}${TRUNCATION_NOTICE}${text.slice(text.length - (keep - head))}`;
 }
 
+/**
+ * A name a secret is assigned to: `API_KEY=`, `GITHUB_TOKEN=`, `DB_PASSWORD=`.
+ * Over-matching costs a value nobody needed in evidence; under-matching
+ * stores a credential.
+ */
+const SECRET_NAME = /token|secret|passw|pwd|key|auth|credential|cookie|session/iu;
+
+/**
+ * `NAME=value` where the name is a secret's, at the start of a word: its
+ * value is one shell word, quotes and escapes included, so a quoted value
+ * with spaces is masked whole and an unclosed quote masks to the end.
+ */
+const ASSIGNMENT =
+  /(^|[\s;&|(`])((?:export\s+)?[A-Za-z_][A-Za-z0-9_]*)=((?:'[^']*(?:'|$)|"(?:\\.|[^"\\])*(?:"|$)|\\.|[^\s'"\\;&|`)])*)/gu;
+
+/**
+ * Build text made safe to store. `redact` knows a token by its shape; a build
+ * also prints the commands it runs, a package manager echoing the script line
+ * among them, and a credential assigned in one has no shape to know it by.
+ */
+function redactBuild(text: string): string {
+  return redact(text).replace(ASSIGNMENT, (whole, lead: string, name: string, value: string) =>
+    SECRET_NAME.test(name) && value !== '' ? `${lead}${name}=${REDACTED}` : whole,
+  );
+}
+
 /** What ran, as evidence names it: an override command redacted and held short. */
 function toolLabel(command: string): string {
-  const label = redact(command);
+  const label = redactBuild(command);
   return label.length <= MAX_TOOL_LABEL_CHARS
     ? label
     : `${label.slice(0, MAX_TOOL_LABEL_CHARS - 1)}…`;

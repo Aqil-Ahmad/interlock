@@ -380,6 +380,52 @@ describe('build analyzer', () => {
     expect(finding?.evidence.some((e) => e.type === 'span')).toBe(false);
   });
 
+  it('masks a secret assigned in the output or the command, a quoted one whole, and nothing else', async () => {
+    const command = `API_KEY='abc def' DB_PASSWORD="p q" NODE_ENV=production node build.mjs`;
+    const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
+      sandbox: makeSandbox(() =>
+        okSandbox({
+          exitCode: 1,
+          stdout: `> fixture build\n> export GITHUB_TOKEN=s3cr3t node build.mjs\nAUTH='unclosed tail`,
+          stderr: 'src/a.ts:1:1 - error',
+        }),
+      ),
+      repoConfig: { toolchain: { build: command } },
+    });
+
+    const outcome = await analyzer.analyze(makeContext({}));
+    const proc = outcome.findings[0]?.evidence.find(
+      (e): e is ProcessOutputEvidence => e.type === 'process-output',
+    );
+    expect(proc?.tool).toBe(
+      'API_KEY=[redacted] DB_PASSWORD=[redacted] NODE_ENV=production node build.mjs',
+    );
+    expect(proc?.output).toContain('> export GITHUB_TOKEN=[redacted] node build.mjs');
+    expect(proc?.output).toContain('AUTH=[redacted]');
+    for (const secret of ['abc', 'def', 'p q', 's3cr3t', 'unclosed', 'tail']) {
+      expect(`${proc?.tool ?? ''}\n${proc?.output ?? ''}`).not.toContain(secret);
+    }
+  });
+
+  it('masks a secret in a tool label handed in directly', () => {
+    const finding = buildFindingFromFailure({
+      runId: RUN_ID,
+      branchA: BRANCH_A,
+      branchB: BRANCH_B,
+      changeSetA: null,
+      changeSetB: null,
+      tool: 'SECRET=hunter2 make',
+      exitCode: 2,
+      output: 'failed',
+      now: '2026-01-01T00:00:00.000Z',
+    });
+    const proc = finding.evidence.find(
+      (e): e is ProcessOutputEvidence => e.type === 'process-output',
+    );
+    expect(proc?.tool).toBe('SECRET=[redacted] make');
+  });
+
   it('bounds oversized build output to MAX_TOOL_OUTPUT_CHARS, keeping its head and its tail', async () => {
     const huge = `> fixture build\n${'progress line\n'.repeat(500)}ERROR in src/b.ts: the bundle failed`;
     const analyzer = createBuildAnalyzer({
@@ -748,6 +794,9 @@ describe('build analyzer', () => {
     expect(normalizeBuildOutput('\x1b[31m/work/src/a.ts:10:2 - error\x1b[0m')).toBe(
       'src/a.ts:<pos> - error',
     );
+    expect(parseBuildLocations('\x1b[31msrc/a.ts:10:2 - error\x1b[0m')).toEqual([
+      { path: 'src/a.ts', line: 10, column: 2 },
+    ]);
     expect(
       parseBuildLocations(
         '/work/src/a.ts(10,3): err\n../outside.ts:1:1\nsrc/b.ts:4:2 - err\n./src/c.ts:7:1 - err',

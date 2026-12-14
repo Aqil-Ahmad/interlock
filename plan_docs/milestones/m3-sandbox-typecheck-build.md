@@ -651,6 +651,12 @@ _which branch caused which half_ of each one.
     cache is wiped when the pool evicts it;
   - dependencies are mounted read-only from the dependency checkout, and a
     deps-dirty pair is `infra-failure` as for the typecheck analyzer.
+  - a build that writes its output into the tree — `dist/`, `.next/`,
+    `tsconfig.tsbuildinfo` — can run: `/work` is read-only and writable mounts
+    may only target `/cache`, so today such a build fails in the merge and in
+    both branches alike, and the analyzer says nothing about any pair. Where
+    its writes go is a change to the sandbox's mounts, so it is decided
+    against the threat model by a person before it is built (hard rule 8).
 
   **Constraints:** hard rule 2 — nothing the build runs, the baseline
   included, runs outside Docker; a build is minutes on a large repository, so
