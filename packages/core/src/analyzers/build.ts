@@ -20,10 +20,17 @@ import type { Analyzer, AnalyzerContext, AnalyzerOutcome } from './analyzer.js';
 import { MAX_TOOL_OUTPUT_CHARS, UNATTRIBUTED_CONFIDENCE } from './attribution.js';
 
 /**
- * The build analyzer: runs the project's build command on the merged tree in
- * the Docker sandbox, filters out failures already present in the baseline
- * (merge base or either branch alone), and attributes the merge-induced
- * failure to the two branches.
+ * The build analyzer: the project's build command run on the merged tree in
+ * the Docker sandbox, kept only when each branch builds on its own, and the
+ * files its output names set against what each branch changed.
+ *
+ * A build answers pass or fail, and its output is not a list of diagnostics
+ * with identities the way the compiler's is: progress lines, timings, counts
+ * and hashes change from run to run. So the baseline is not subtracted line by
+ * line, which would call a build already broken on `main` broken by the merge
+ * whenever a timing differed. The merge broke the build when both branches
+ * build and it does not; when either branch fails alone, the analyzer cannot
+ * tell what the merge added, and says nothing.
  */
 
 export const BUILD_RULE = 'merge-breaks-build';
@@ -44,9 +51,16 @@ const LOCATED_RATIONALE = 'The build failed on the merged tree. The output names
 const UNATTRIBUTED_RATIONALE =
   'The build failed on the merged tree, and the output does not isolate which branch caused the failure.';
 
-const TRUNCATION_NOTICE = '\n...[truncated]';
+const TRUNCATION_NOTICE = '\n...[truncated]...\n';
 
-export type BuildBaselineTree = 'base' | 'a' | 'b';
+/** How much of a bounded output is its head; the rest is its tail. */
+const HEAD_SHARE = 1 / 3;
+
+/** The longest override command an evidence's `tool` carries. */
+const MAX_TOOL_LABEL_CHARS = 200;
+
+/** Each branch alone: the merge base is not asked, since its result changes nothing. */
+export type BuildBaselineTree = 'a' | 'b';
 
 export interface BuildBaselineRequest {
   readonly tree: BuildBaselineTree;
@@ -79,8 +93,9 @@ export interface BuildAnalyzerOptions {
   /** Optional host cache root when writable cache mounts are supplied. */
   readonly cacheRoot?: string;
   /**
-   * Builds the merge base and each branch alone, so only what the merge
-   * introduced produces a Finding.
+   * Builds each branch alone, so only a failure the merge introduced produces
+   * a Finding. Asked only once the merge has failed, and for branch B only
+   * once branch A has built.
    *
    * Required, so no analyzer can be made without deciding: with no baseline a
    * repository that already fails to build, or a build that cannot run in the
@@ -141,7 +156,9 @@ export function createBuildAnalyzer(options: BuildAnalyzerOptions): Analyzer {
 
       const argv =
         buildPlan.origin === 'detected' ? buildPlan.argv : shellCommand(buildPlan.command);
-      const tool = buildPlan.origin === 'detected' ? buildPlan.argv.join(' ') : 'override';
+      const tool = toolLabel(
+        buildPlan.origin === 'detected' ? buildPlan.argv.join(' ') : buildPlan.command,
+      );
 
       const mergeOutcome = await runBuildInSandbox(sandbox, {
         tree: slot.path,
@@ -161,26 +178,21 @@ export function createBuildAnalyzer(options: BuildAnalyzerOptions): Analyzer {
         return infraFailure(mergeOutcome.diagnostic);
       }
 
-      const baselineResult = await filterWithBaseline(
-        mergeOutcome.output,
-        {
-          mergeBaseSha: mergeRequest.mergeBaseSha,
-          commitA: mergeRequest.commitA,
-          commitB: mergeRequest.commitB,
-          argv,
-          signal,
-        },
+      const baseline = await branchesBuildAlone(
+        { commitA: mergeRequest.commitA, commitB: mergeRequest.commitB, argv, signal },
         checkBaseline,
       );
-      if (baselineResult.kind === 'skipped') return { verdict: 'skipped', findings: [] };
-      if (baselineResult.kind === 'timeout') {
-        return { verdict: 'timeout', findings: [], diagnostic: baselineResult.diagnostic };
+      if (baseline.kind === 'skipped') return { verdict: 'skipped', findings: [] };
+      if (baseline.kind === 'timeout') {
+        return { verdict: 'timeout', findings: [], diagnostic: baseline.diagnostic };
       }
-      if (baselineResult.kind === 'infra-failure') {
-        return infraFailure(baselineResult.diagnostic);
+      if (baseline.kind === 'infra-failure') return infraFailure(baseline.diagnostic);
+      if (baseline.kind === 'branch-fails') {
+        log.debug('merge build failure not judged: a branch fails to build alone', {
+          tree: baseline.tree,
+        });
+        return CLEAN;
       }
-      if (baselineResult.kind === 'pre-existing') return CLEAN;
-      const inducedOutput = baselineResult.output;
 
       const finding = buildFindingFromFailure({
         runId: context.runId,
@@ -190,7 +202,7 @@ export function createBuildAnalyzer(options: BuildAnalyzerOptions): Analyzer {
         changeSetB: context.changeSetB,
         tool: mergeOutcome.tool,
         exitCode: mergeOutcome.exitCode,
-        output: inducedOutput,
+        output: mergeOutcome.output,
         now: new Date().toISOString(),
       });
 
@@ -249,14 +261,12 @@ export async function runBuildInSandbox(
 }
 
 /**
- * Compare the merge's build failure output against the merge base and each
- * branch alone. Returns `pre-existing` when the baseline already explains the
- * failure, or `induced` with only the lines new to the merge.
+ * Whether each branch builds on its own: `built` when both do, or the first
+ * that does not. Sequential, and stopped at the first failure, since each is
+ * a whole build and one failure settles the answer.
  */
-async function filterWithBaseline(
-  mergeOutput: string,
+async function branchesBuildAlone(
   params: {
-    readonly mergeBaseSha: string;
     readonly commitA: string;
     readonly commitB: string;
     readonly argv: readonly string[];
@@ -264,76 +274,27 @@ async function filterWithBaseline(
   },
   checkBaseline: (request: BuildBaselineRequest) => Promise<BuildTreeOutcome>,
 ): Promise<
-  | { readonly kind: 'induced'; readonly output: string }
-  | { readonly kind: 'pre-existing' }
+  | { readonly kind: 'built' }
+  | { readonly kind: 'branch-fails'; readonly tree: BuildBaselineTree }
   | { readonly kind: 'skipped' }
   | { readonly kind: 'timeout'; readonly diagnostic: string }
   | { readonly kind: 'infra-failure'; readonly diagnostic: string }
 > {
-  const baselineEntries: readonly [BuildBaselineTree, string][] = [
-    ['base', params.mergeBaseSha],
+  const branches: readonly (readonly [BuildBaselineTree, string])[] = [
     ['a', params.commitA],
     ['b', params.commitB],
   ];
-
-  const baselineOutputs: string[] = [];
-  for (const [tree, commitSha] of baselineEntries) {
+  for (const [tree, commitSha] of branches) {
     const outcome = await checkBaseline({
       tree,
       commitSha,
       argv: params.argv,
       signal: params.signal,
     });
-    if (outcome.kind === 'skipped') return outcome;
-    if (outcome.kind === 'timeout') return outcome;
-    if (outcome.kind === 'infra-failure') return outcome;
-    if (outcome.kind === 'failed') {
-      baselineOutputs.push(outcome.output);
-    }
+    if (outcome.kind === 'failed') return { kind: 'branch-fails', tree };
+    if (outcome.kind !== 'passed') return outcome;
   }
-
-  if (baselineOutputs.length === 0) {
-    return { kind: 'induced', output: mergeOutput };
-  }
-
-  const filtered = diffBuildOutputs(mergeOutput, baselineOutputs);
-  if (filtered === null) return { kind: 'pre-existing' };
-  return { kind: 'induced', output: filtered };
-}
-
-/**
- * Subtract baseline failure lines from the merge's build output using
- * normalized line signatures. Returns `null` when every failure line in the
- * merge output is already explained by at least one baseline run.
- */
-export function diffBuildOutputs(
-  mergeOutput: string,
-  baselineOutputs: readonly string[],
-): string | null {
-  const normalizedMerge = normalizeBuildOutput(mergeOutput);
-  if (normalizedMerge === '') return null;
-
-  for (const baseOut of baselineOutputs) {
-    if (normalizeBuildOutput(baseOut) === normalizedMerge) {
-      return null;
-    }
-  }
-
-  const baselineLines = new Set<string>();
-  for (const baseOut of baselineOutputs) {
-    for (const line of baseOut.split(/\r?\n/u)) {
-      const norm = normalizeBuildOutput(line);
-      if (norm !== '') baselineLines.add(norm);
-    }
-  }
-
-  const remaining = mergeOutput.split(/\r?\n/u).filter((line) => {
-    const norm = normalizeBuildOutput(line);
-    return norm !== '' && !baselineLines.has(norm);
-  });
-
-  if (remaining.length === 0) return null;
-  return boundOutput(remaining.join('\n'));
+  return { kind: 'built' };
 }
 
 /**
@@ -443,21 +404,39 @@ export function buildFindingFromFailure(params: {
   };
 }
 
-/** Stable reconciliation key for a build Finding across runs, unordered by branch. */
-export function buildFindingKey(
-  branchA: BranchRefId,
-  branchB: BranchRefId,
-  rule: string = BUILD_RULE,
-): string {
-  const [first, second] = branchA < branchB ? [branchA, branchB] : [branchB, branchA];
-  return JSON.stringify(['build', first, second, rule]);
+/**
+ * The key a build Finding is reconciled across runs by, or null for any
+ * other: the pair unordered and the rule. One per pair, since a build fails
+ * as a whole, and never a line, a commit or the output, which change from run
+ * to run while the break stands.
+ */
+export function buildFindingKey(finding: Finding): string | null {
+  if (finding.kind !== 'build') return null;
+  const pair = [finding.attribution.branchA, finding.attribution.branchB].sort();
+  return JSON.stringify(['build', finding.rule, ...pair]);
 }
 
-/** Content hash for build Finding dismissal matching: ignores line/column shifts. */
-export function buildFindingContent(output: string): string {
-  return createHash('sha256')
-    .update(normalizeBuildOutput(redact(output)))
-    .digest('hex');
+/**
+ * What a dismissal of a build Finding is held to, or null for any other or
+ * one with no output: the lines of its output that name a location, with
+ * positions taken out; or, when none does, the whole output with every number
+ * taken out, since timings and counts move on every run.
+ */
+export function buildFindingContent(finding: Finding): string | null {
+  if (finding.kind !== 'build') return null;
+  const output = finding.evidence.find(
+    (evidence): evidence is ProcessOutputEvidence => evidence.type === 'process-output',
+  );
+  if (output === undefined) return null;
+  const located = output.output
+    .split(/\r?\n/u)
+    .filter((line) => parseBuildLocations(line).length > 0)
+    .map(normalizeBuildOutput);
+  const identity =
+    located.length > 0
+      ? [...new Set(located)].sort()
+      : [normalizeBuildOutput(output.output).replace(/\d+/gu, '#')];
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
 function changedPathsOf(changeSet: ChangeSet | null): Set<string> {
@@ -475,8 +454,22 @@ function formatBuildOutput(stdout: string, stderr: string): string {
   return parts.join('\n');
 }
 
+/**
+ * The output held to the evidence cap, keeping both ends: a package manager
+ * prints the command at the head and a bundler its error at the tail, after
+ * whatever progress came first.
+ */
 function boundOutput(text: string): string {
   if (text.length <= MAX_TOOL_OUTPUT_CHARS) return text;
   const keep = MAX_TOOL_OUTPUT_CHARS - TRUNCATION_NOTICE.length;
-  return `${text.slice(0, Math.max(0, keep))}${TRUNCATION_NOTICE}`;
+  const head = Math.floor(keep * HEAD_SHARE);
+  return `${text.slice(0, head)}${TRUNCATION_NOTICE}${text.slice(text.length - (keep - head))}`;
+}
+
+/** What ran, as evidence names it: an override command redacted and held short. */
+function toolLabel(command: string): string {
+  const label = redact(command);
+  return label.length <= MAX_TOOL_LABEL_CHARS
+    ? label
+    : `${label.slice(0, MAX_TOOL_LABEL_CHARS - 1)}…`;
 }

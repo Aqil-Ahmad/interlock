@@ -31,7 +31,7 @@ import {
   buildFindingContent,
   buildFindingKey,
   createBuildAnalyzer,
-  diffBuildOutputs,
+  buildFindingFromFailure,
   normalizeBuildOutput,
   parseBuildLocations,
 } from './build.js';
@@ -321,6 +321,23 @@ describe('build analyzer', () => {
     expect(seenArgv).toEqual(['sh', '-c', 'make build']);
   });
 
+  it('names an override command as the tool that failed, redacted and held short', async () => {
+    const command = `make build TOKEN=ghp_1234567890abcdefghijklmnopqrstuvwxyz ${'x'.repeat(300)}`;
+    const analyzer = createBuildAnalyzer({
+      checkBaseline: buildsClean,
+      sandbox: makeSandbox(() => okSandbox({ exitCode: 2, stderr: 'make: *** failed' })),
+      repoConfig: { toolchain: { build: command } },
+    });
+
+    const outcome = await analyzer.analyze(makeContext({}));
+    const proc = outcome.findings[0]?.evidence.find(
+      (e): e is ProcessOutputEvidence => e.type === 'process-output',
+    );
+    expect(proc?.tool).toMatch(/^make build TOKEN=/u);
+    expect(proc?.tool).not.toContain('ghp_1234567890abcdefghijklmnopqrstuvwxyz');
+    expect(proc?.tool.length).toBeLessThanOrEqual(200);
+  });
+
   it('raises a redacted Finding with ProcessOutputEvidence when the build fails', async () => {
     const analyzer = createBuildAnalyzer({
       checkBaseline: buildsClean,
@@ -363,8 +380,8 @@ describe('build analyzer', () => {
     expect(finding?.evidence.some((e) => e.type === 'span')).toBe(false);
   });
 
-  it('bounds oversized build output to MAX_TOOL_OUTPUT_CHARS', async () => {
-    const huge = 'error line\n'.repeat(500);
+  it('bounds oversized build output to MAX_TOOL_OUTPUT_CHARS, keeping its head and its tail', async () => {
+    const huge = `> fixture build\n${'progress line\n'.repeat(500)}ERROR in src/b.ts: the bundle failed`;
     const analyzer = createBuildAnalyzer({
       checkBaseline: buildsClean,
       sandbox: makeSandbox(() =>
@@ -384,6 +401,8 @@ describe('build analyzer', () => {
     );
     expect(proc?.output.length).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_CHARS);
     expect(proc?.output).toContain('[truncated]');
+    expect(proc?.output.startsWith('> fixture build')).toBe(true);
+    expect(proc?.output.endsWith('ERROR in src/b.ts: the bundle failed')).toBe(true);
   });
 
   it('names no origin whoever touched the failing file, and says whose files the output names', async () => {
@@ -433,68 +452,88 @@ describe('build analyzer', () => {
     expect(unlocated.findings[0]?.confidence).toBe(UNATTRIBUTED_CONFIDENCE);
   });
 
-  it('filters out pre-existing build failures using checkBaseline', async () => {
-    const checkBaseline = (req: BuildBaselineRequest): Promise<BuildTreeOutcome> => {
-      if (req.tree === 'base') {
-        return Promise.resolve({
-          kind: 'failed',
-          exitCode: 2,
-          output: '/work/src/a.ts(4,2): error TS2345: already broken on main',
-          tool: 'pnpm run build',
-        });
-      }
-      return Promise.resolve({ kind: 'passed' });
-    };
-
-    const analyzer = createBuildAnalyzer({
-      sandbox: makeSandbox(() =>
-        okSandbox({
-          exitCode: 2,
-          stderr: '/work/src/a.ts(12,5): error TS2345: already broken on main',
-          durationMs: 10,
-        }),
-      ),
-      checkBaseline,
-    });
-
-    const outcome = await analyzer.analyze(makeContext({}));
-    expect(outcome.verdict).toBe('clean');
-    expect(outcome.findings).toHaveLength(0);
-  });
-
-  it('keeps only the merge-introduced lines when baseline already had another failure line', async () => {
-    const analyzer = createBuildAnalyzer({
-      sandbox: makeSandbox(() =>
-        okSandbox({
-          exitCode: 2,
-          stderr: [
-            'src/old.ts:3:1 - warning: pre-existing failure',
-            'src/b.ts:9:4 - error: missing export introduced by merge',
-          ].join('\n'),
-          durationMs: 10,
-        }),
-      ),
-      checkBaseline: (req) =>
-        Promise.resolve(
-          req.tree === 'base'
+  describe('the baseline: each branch alone', () => {
+    const failing = (tree: BuildBaselineRequest['tree'] | null) => {
+      const asked: BuildBaselineRequest[] = [];
+      const checkBaseline = (req: BuildBaselineRequest): Promise<BuildTreeOutcome> => {
+        asked.push(req);
+        return Promise.resolve(
+          req.tree === tree
             ? {
                 kind: 'failed',
                 exitCode: 2,
-                output: 'src/old.ts:1:1 - warning: pre-existing failure',
+                output: 'src/a.ts(4,2): error TS2345: already broken',
                 tool: 'pnpm run build',
               }
             : { kind: 'passed' },
-        ),
+        );
+      };
+      return { asked, checkBaseline };
+    };
+    const brokenMerge = () =>
+      makeSandbox(() =>
+        okSandbox({ exitCode: 2, stderr: 'src/a.ts(12,5): error TS2345: broken', durationMs: 5 }),
+      );
+
+    it('asks each branch at its own commit with the merge’s command, and never the merge base', async () => {
+      const { asked, checkBaseline } = failing(null);
+      const analyzer = createBuildAnalyzer({ checkBaseline, sandbox: brokenMerge() });
+
+      expect((await analyzer.analyze(makeContext({}))).verdict).toBe('findings');
+      expect(asked.map(({ tree, commitSha, argv }) => ({ tree, commitSha, argv }))).toEqual([
+        { tree: 'a', commitSha: COMMIT_A, argv: ['pnpm', 'run', 'build'] },
+        { tree: 'b', commitSha: COMMIT_B, argv: ['pnpm', 'run', 'build'] },
+      ]);
     });
 
-    const outcome = await analyzer.analyze(makeContext({}));
-    expect(outcome.verdict).toBe('findings');
-    const proc = outcome.findings[0]?.evidence.find(
-      (e): e is ProcessOutputEvidence => e.type === 'process-output',
+    it('says nothing when branch A fails alone, and does not build branch B', async () => {
+      const { asked, checkBaseline } = failing('a');
+      const analyzer = createBuildAnalyzer({ checkBaseline, sandbox: brokenMerge() });
+
+      expect(await analyzer.analyze(makeContext({}))).toEqual({ verdict: 'clean', findings: [] });
+      expect(asked.map((req) => req.tree)).toEqual(['a']);
+    });
+
+    it('says nothing when branch B fails alone, whatever its output', async () => {
+      const { checkBaseline } = failing('b');
+      const analyzer = createBuildAnalyzer({ checkBaseline, sandbox: brokenMerge() });
+
+      expect(await analyzer.analyze(makeContext({}))).toEqual({ verdict: 'clean', findings: [] });
+    });
+
+    it('is never asked when the merge builds', async () => {
+      const { asked, checkBaseline } = failing('a');
+      const analyzer = createBuildAnalyzer({
+        checkBaseline,
+        sandbox: makeSandbox(() => okSandbox()),
+      });
+
+      expect((await analyzer.analyze(makeContext({}))).verdict).toBe('clean');
+      expect(asked).toEqual([]);
+    });
+
+    it.each([
+      ['skipped', { kind: 'skipped' }, { verdict: 'skipped', findings: [] }],
+      [
+        'timeout',
+        { kind: 'timeout', diagnostic: 'slow' },
+        { verdict: 'timeout', findings: [], diagnostic: 'slow' },
+      ],
+      [
+        'infra-failure',
+        { kind: 'infra-failure', diagnostic: 'docker down' },
+        { verdict: 'infra-failure', findings: [], diagnostic: 'docker down' },
+      ],
+    ] as const)(
+      'answers a baseline that was %s as that, never as clean or a Finding',
+      async (_name, outcome, expected) => {
+        const analyzer = createBuildAnalyzer({
+          checkBaseline: () => Promise.resolve(outcome),
+          sandbox: brokenMerge(),
+        });
+        expect(await analyzer.analyze(makeContext({}))).toEqual(expected);
+      },
     );
-    expect(proc?.output).not.toContain('pre-existing failure');
-    expect(proc?.output).toContain('missing export introduced by merge');
-    expect(outcome.findings[0]?.attribution.originBranch).toBeNull();
   });
 
   it('maps sandbox infrastructure errors, timeouts, and cancellations accurately', async () => {
@@ -538,6 +577,15 @@ describe('build analyzer', () => {
       sandbox: makeSandbox(() => Promise.reject(new TypeError('unexpected bug'))),
     });
     await expect(buggy.analyze(makeContext({}))).rejects.toThrow('unexpected bug');
+
+    // An error of Interlock's own that is not the environment is a bug too.
+    const refused = createBuildAnalyzer({
+      checkBaseline: buildsClean,
+      sandbox: makeSandbox(() =>
+        Promise.reject(new InterlockError('GIT_COMMAND_FAILED', 'a bug of our own')),
+      ),
+    });
+    await expect(refused.analyze(makeContext({}))).rejects.toThrow('a bug of our own');
   });
 
   it('runs end-to-end against a real shadow repo and pool slot without touching the user repo', async () => {
@@ -638,18 +686,68 @@ describe('build analyzer', () => {
     expect(git(repoDir, 'status', '--porcelain')).toBe('');
   });
 
-  it('produces order-independent keys and position-independent content hashes', () => {
-    expect(buildFindingKey(BRANCH_A, BRANCH_B)).toBe(buildFindingKey(BRANCH_B, BRANCH_A));
-    expect(buildFindingContent('/work/src/a.ts(12,4): error ghp_secret1234567890abcdef')).toBe(
-      buildFindingContent('src/a.ts(99,1): error ghp_secret1234567890abcdef'),
-    );
+  describe('identity', () => {
+    const findingFor = (output: string, pair: [BranchRefId, BranchRefId] = [BRANCH_A, BRANCH_B]) =>
+      buildFindingFromFailure({
+        runId: RUN_ID,
+        branchA: pair[0],
+        branchB: pair[1],
+        changeSetA: null,
+        changeSetB: null,
+        tool: 'pnpm run build',
+        exitCode: 2,
+        output,
+        now: '2026-01-01T00:00:00.000Z',
+      });
+
+    it('keys a build Finding on the pair unordered and the rule, whatever its output', () => {
+      const key = buildFindingKey(findingFor('src/a.ts(12,4): error one'));
+      expect(key).not.toBeNull();
+      expect(buildFindingKey(findingFor('src/a.ts(12,4): error one', [BRANCH_B, BRANCH_A]))).toBe(
+        key,
+      );
+      expect(buildFindingKey(findingFor('src/z.ts(1,1): error two'))).toBe(key);
+      expect(buildFindingKey(findingFor('x', [BRANCH_A, ulid<BranchRefId>()]))).not.toBe(key);
+    });
+
+    it('holds a dismissal while the located lines stand, wherever they moved and whatever else ran', () => {
+      const content = buildFindingContent(
+        findingFor('> build\n/work/src/a.ts(12,4): error TS2345: broken\nDone in 1.2s'),
+      );
+      expect(
+        buildFindingContent(
+          findingFor('> build\nsrc/a.ts(99,1): error TS2345: broken\nDone in 9.8s'),
+        ),
+      ).toBe(content);
+      expect(
+        buildFindingContent(
+          findingFor('> build\nsrc/a.ts(12,4): error TS2554: other\nDone in 1.2s'),
+        ),
+      ).not.toBe(content);
+    });
+
+    it('holds one with nothing located while only its numbers move', () => {
+      const content = buildFindingContent(findingFor('bundle failed after 312 modules in 1.2s'));
+      expect(buildFindingContent(findingFor('bundle failed after 318 modules in 4.0s'))).toBe(
+        content,
+      );
+      expect(buildFindingContent(findingFor('bundle crashed after 312 modules in 1.2s'))).not.toBe(
+        content,
+      );
+    });
+
+    it('answers another kind, or one with no output, with null', () => {
+      const textual = { ...findingFor('x'), kind: 'textual' as const };
+      expect(buildFindingKey(textual)).toBeNull();
+      expect(buildFindingContent(textual)).toBeNull();
+      expect(buildFindingContent({ ...findingFor('x'), evidence: [] })).toBeNull();
+    });
   });
 
   it('normalizes ANSI codes, container prefixes, and positions; parses source locations safely', () => {
     expect(normalizeBuildOutput('\x1b[31m/work/src/a.ts:10:2 - error\x1b[0m')).toBe(
       'src/a.ts:<pos> - error',
     );
-    expect(diffBuildOutputs('src/a.ts:1:1 - err', ['src/a.ts:9:9 - err'])).toBeNull();
     expect(
       parseBuildLocations(
         '/work/src/a.ts(10,3): err\n../outside.ts:1:1\nsrc/b.ts:4:2 - err\n./src/c.ts:7:1 - err',
