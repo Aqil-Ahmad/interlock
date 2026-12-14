@@ -160,6 +160,7 @@ case "$1" in
     echo created; exit 0 ;;
   start)
     case "$mode" in hang|hang-bad-inspect|hang-exec-dies) exec sleep 600 ;; esac
+    if [ "$mode" = flood ]; then printf 'FIRST'; head -c 5000 /dev/zero | tr '\\0' m; printf 'LAST'; exit 0; fi
     echo out; exit 0 ;;
   inspect)
     case "$mode" in
@@ -210,6 +211,17 @@ exit 2
     expect(error.details.reason).toBe('mount-unreachable');
     expect(error.remedy).toMatch(/File sharing/u);
     expect(calls().some((call) => call.startsWith('rm '))).toBe(true);
+  });
+
+  it('keeps both ends of a stream past the cap, so an error printed last survives progress', async () => {
+    const result = await runnerIn('flood', { maxOutputBytes: 1024 }).run({
+      tree: makeTree(),
+      argv: ['true'],
+    });
+    expect(result.stdout).toHaveLength(1024);
+    expect(result.stdout.startsWith('FIRSTm')).toBe(true);
+    expect(result.stdout.endsWith('mLAST')).toBe(true);
+    expect(result.stdoutTruncated).toBe(true);
   });
 
   it('reports a container Docker could not start as unavailable, never as its exit code', async () => {

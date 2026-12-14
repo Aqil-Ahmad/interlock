@@ -179,28 +179,55 @@ async function assertMountPoints(tree: string, planned: readonly PlannedMount[])
   }
 }
 
-/** Keeps the first `limit` bytes of a stream and notes whether more came. */
+/**
+ * Keeps `limit` bytes of a stream, half from its start and half from its end,
+ * and notes whether more came. Both ends, because a build prints its command
+ * first and its error last, with however much progress between: a cap that
+ * kept only the start would hand back the progress and drop the error.
+ */
 class CappedStream {
-  private readonly chunks: Buffer[] = [];
-  private kept = 0;
-  private readonly limit: number;
+  private readonly head: Buffer[] = [];
+  private headKept = 0;
+  private tail: Buffer[] = [];
+  private tailKept = 0;
+  private readonly headLimit: number;
+  private readonly tailLimit: number;
   truncated = false;
 
   constructor(limit: number) {
-    this.limit = limit;
+    this.headLimit = Math.ceil(limit / 2);
+    this.tailLimit = limit - this.headLimit;
   }
 
   push(chunk: Buffer): void {
-    const room = this.limit - this.kept;
-    if (chunk.length > room) this.truncated = true;
-    if (room <= 0) return;
-    const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
-    this.chunks.push(part);
-    this.kept += part.length;
+    const room = this.headLimit - this.headKept;
+    if (room > 0) {
+      const part = chunk.length > room ? chunk.subarray(0, room) : chunk;
+      this.head.push(part);
+      this.headKept += part.length;
+      chunk = chunk.subarray(part.length);
+    }
+    if (chunk.length === 0) return;
+    this.tail.push(chunk);
+    this.tailKept += chunk.length;
+    // Dropped from the front until the tail fits; whatever is dropped is the
+    // middle of the stream, and the stream is then cut.
+    while (this.tailKept > this.tailLimit) {
+      this.truncated = true;
+      const first = this.tail[0]!;
+      const over = this.tailKept - this.tailLimit;
+      if (first.length <= over) {
+        this.tail.shift();
+        this.tailKept -= first.length;
+      } else {
+        this.tail[0] = first.subarray(over);
+        this.tailKept -= over;
+      }
+    }
   }
 
   text(): string {
-    return redact(Buffer.concat(this.chunks).toString('utf8'));
+    return redact(Buffer.concat([...this.head, ...this.tail]).toString('utf8'));
   }
 }
 

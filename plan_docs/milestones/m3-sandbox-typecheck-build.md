@@ -95,7 +95,7 @@ _which branch caused which half_ of each one.
     Linux CI when Docker is missing.
   - Not built here: wiring `SandboxRunner.reapOrphans` into daemon start, the
     per-slot cache's eviction wipe, and the dependency mount layout. Each is
-    the first task that needs it: the build analyzer for the first two, the
+    the first task that needs it: the build analyzer in the pipeline for the first two, the
     typecheck runner's sandboxed counterpart for the third.
 
 - [x] **Toolchain detection**
@@ -656,10 +656,56 @@ _which branch caused which half_ of each one.
   commits. Adding a floor edits `eval/` and needs a human's approval (hard
   rule 6) before it is made.
 
-- [ ] **Build analyzer**
+- [x] **Build analyzer**
       **Files:** `packages/core/src/analyzers/build.ts`
       **What:** the same three steps for the project's build command.
       **Done when:** a merge that typechecks but fails to build produces a Finding with the build output as evidence, redacted.
+
+  **The baseline is each branch alone.** A build answers pass or fail, and its
+  output has no diagnostics with identities: progress, timings, counts and
+  hashes change between runs. Subtracting a failing baseline line by line
+  calls a build already broken on `main` broken by the merge whenever a timing
+  differs. So the merge broke the build when both branches build alone and it
+  does not; when either fails alone the analyzer says nothing. The merge base
+  is not asked, since its result changes neither answer, and branch B is not
+  built once branch A has failed.
+
+  **No origin.** Build output says where a failure surfaced — usually the file
+  that depends on the change, not the one that made it — so a Finding names no
+  branch, at the unattributed confidence, and its rationale says whose files
+  the output names. Evidence is the process output, its head and tail kept
+  under the cap, with the locations it names; no span, since no excerpt of
+  source is read. Identity: one Finding per pair and rule; a dismissal holds
+  while the located lines stand, positions removed, or with none located,
+  while the output stands with its numbers removed.
+
+- [ ] **Build analyzer in the pipeline**
+      **Files:** `packages/daemon/src/typecheck.ts` or a sibling, `packages/daemon/src/daemon.ts`, `packages/core/src/analyzers/build.ts`, `packages/core/src/analyzers/finding-identity.ts`
+      **What:** the daemon runs the build analyzer after the typecheck one, in the same slot.
+      **Done when:**
+  - `checkBaseline` builds each branch's own tree in the sandbox, with the
+    same command and mounts, from a checkout of the shadow — never the user's
+    repository — and its answer is cached on the tree and the command, so a
+    branch is built once per content rather than once per pair;
+  - the toolchain override is the run's repository's own, not one fixed when
+    the analyzer is made, and the analyzer's fingerprint names the sandbox
+    image, so a changed image or override is a miss;
+  - `findingKey` and `findingContent` answer a build Finding, so it reconciles
+    across runs and can be dismissed;
+  - `SandboxRunner.reapOrphans` runs at daemon start, and a slot's sandbox
+    cache is wiped when the pool evicts it;
+  - dependencies are mounted read-only from the dependency checkout, and a
+    deps-dirty pair is `infra-failure` as for the typecheck analyzer.
+  - a build that writes its output into the tree — `dist/`, `.next/`,
+    `tsconfig.tsbuildinfo` — can run: `/work` is read-only and writable mounts
+    may only target `/cache`, so today such a build fails in the merge and in
+    both branches alike, and the analyzer says nothing about any pair. Where
+    its writes go is a change to the sandbox's mounts, so it is decided
+    against the threat model by a person before it is built (hard rule 8).
+
+  **Constraints:** hard rule 2 — nothing the build runs, the baseline
+  included, runs outside Docker; a build is minutes on a large repository, so
+  a pair is built only when it is hot and its merge typechecked clean.
 
 - [x] **Infra failure handling**
       **Files:** `packages/core/src/analyzers/analyzer.ts`, `packages/daemon/src/scheduler/run-pipeline.ts`, `packages/daemon/src/scheduler/index.ts`, `packages/daemon/src/check.ts`, `packages/cli/src/commands/check.ts`, `packages/cli/src/commands/status.ts`, `packages/cli/src/render.ts`, `docs/architecture.md`, `plan_docs/log.md`
